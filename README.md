@@ -1,6 +1,7 @@
 # MiniGrid Navigation with Imagined Transitions of a World Model
 
-**This is a minigrid navigation task using deep reinforcement learning (DRL) with imagined transitions of a world model, hence the name "imagera".
+**This is a minigrid navigation task using deep reinforcement learning (DRL) with imagined transitions of a world model, hence the name "imagera". 
+Deterministic transitions of the world model are augmented using structured state-space sequence (S4) and selective variants (S6) models as in Mamba.
 Visual demonstrations of the minigrid navigation task are available at [...](https://youtu.be/Bguwxrdpm9Y).**
 
 ---
