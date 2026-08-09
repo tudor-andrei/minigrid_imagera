@@ -9,8 +9,6 @@ Visual demonstrations of the minigrid navigation task are available at [...](htt
 
 * [Prerequisites](#prerequisites)
 * [Dependencies](#dependencies)
-* [Troubleshooting](#troubleshooting)
-* [Notes](#notes)
 * [Results](#results)
 * [Citation](#citation)
 * [Contributing](#contributing)
@@ -231,6 +229,24 @@ git add .
 
 ```bash
 git commit -m "Initial project setup"
+```
+
+Connect the local repository to GitHub:
+
+```bash
+git remote add origin https://github.com/tudor-andrei/minigrid_imagera.git
+```
+
+Push the main branch:
+
+```bash
+git push -u origin main
+```
+
+Future commits can be pushed with:
+
+```bash
+git push
 ```
 
 ---
