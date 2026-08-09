@@ -25,6 +25,7 @@ class GRUCell(nnx.Module):
         rhx = jnp.concatenate([rh, x], axis=-1)
         h_tilde = jnp.tanh(self.w_h(rhx))
         new_h = (1.0 - z) * h + z * h_tilde
+
         return new_h, new_h
 
 
@@ -35,7 +36,15 @@ class S4Cell(nnx.Module):
     def __init__(self, input_size: int, hidden_size: int, *, rngs: nnx.Rngs):
         self.hidden_size = hidden_size
 
-        self.A_log = nnx.Param(jnp.zeros((hidden_size,)))
+        # self.A_log = nnx.Param(jnp.zeros((hidden_size,)))
+        # FIX: HiPPO-LegS's raw diagonal -(n+1) grows unbounded with hidden_size,
+        # which forces most channels to fully reset every step (A_bar ~ 0) once
+        # hidden_size is a few hundred. Real S4D keeps the decay (real) part
+        # roughly constant — only the dropped imaginary/oscillatory term grows
+        # with n. Bounding to [1, 16] keeps a HiPPO-like spread of timescales
+        # without collapsing half the state.
+        hippo_diag = jnp.linspace(1.0, 16.0, hidden_size, dtype=jnp.float32)
+        self.A_log = nnx.Param(jnp.log(hippo_diag))
 
         self.B = nnx.Param(jax.random.normal(rngs.params(), (hidden_size,)) * 0.1)
 
@@ -43,9 +52,16 @@ class S4Cell(nnx.Module):
 
         self.D = nnx.Param(jnp.ones((hidden_size,)))
 
-        self.delta_bias = nnx.Param(
-            jnp.log(-jnp.expm1(-0.1 * jnp.ones((hidden_size,))))
+        # FIX: Mamba initializes delta_bias with a log-uniform spread per channel
+        # (delta_min=1e-3 to delta_max=1e-1), not one shared scalar — giving Δ its own
+        # independent source of per-channel timescale diversity alongside A.
+        delta_min, delta_max = 1e-3, 1e-1
+        delta_init = jnp.exp(
+            jax.random.uniform(rngs.params(), (hidden_size,))
+            * (jnp.log(delta_max) - jnp.log(delta_min))
+            + jnp.log(delta_min)
         )
+        self.delta_bias = nnx.Param(delta_init + jnp.log(-jnp.expm1(-delta_init)))
 
         self.delta_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
         self.input_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
@@ -86,20 +102,35 @@ class MambaCell(nnx.Module):
     def __init__(self, input_size: int, hidden_size: int, *, rngs: nnx.Rngs):
         self.hidden_size = hidden_size
 
-        self.A_log = nnx.Param(
-            jax.random.uniform(
-                rngs.params(),
-                (hidden_size,),
-                minval=jnp.log(1.0),
-                maxval=jnp.log(16.0),
-            )
-        )
+        # self.A_log = nnx.Param(
+        #     jax.random.uniform(
+        #         rngs.params(),
+        #         (hidden_size,),
+        #         minval=jnp.log(1.0),
+        #         maxval=jnp.log(16.0),
+        #     )
+        # )
+        # FIX: HiPPO-LegS's raw diagonal -(n+1) grows unbounded with hidden_size,
+        # which forces most channels to fully reset every step (A_bar ~ 0) once
+        # hidden_size is a few hundred. Real S4D keeps the decay (real) part
+        # roughly constant — only the dropped imaginary/oscillatory term grows
+        # with n. Bounding to [1, 16] keeps a HiPPO-like spread of timescales
+        # without collapsing half the state.
+        hippo_diag = jnp.linspace(1.0, 16.0, hidden_size, dtype=jnp.float32)
+        self.A_log = nnx.Param(jnp.log(hippo_diag))
 
         self.D = nnx.Param(jnp.ones((hidden_size,)))
 
-        self.delta_bias = nnx.Param(
-            jnp.log(-jnp.expm1(-0.1 * jnp.ones((hidden_size,))))
+        # FIX: Mamba initializes delta_bias with a log-uniform spread per channel
+        # (delta_min=1e-3 to delta_max=1e-1), not one shared scalar — giving Δ its own
+        # independent source of per-channel timescale diversity alongside A.
+        delta_min, delta_max = 1e-3, 1e-1
+        delta_init = jnp.exp(
+            jax.random.uniform(rngs.params(), (hidden_size,))
+            * (jnp.log(delta_max) - jnp.log(delta_min))
+            + jnp.log(delta_min)
         )
+        self.delta_bias = nnx.Param(delta_init + jnp.log(-jnp.expm1(-delta_init)))
 
         self.input_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
         self.gate_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
@@ -109,7 +140,12 @@ class MambaCell(nnx.Module):
         self.output_proj = nnx.Linear(hidden_size, hidden_size, rngs=rngs)
 
     def __call__(self, h: jax.Array, x: jax.Array):
-        u = self.input_proj(x)
+        # FIX: Mamba applies SiLU to the (conv+)projected input before it enters
+        # the SSM. The conv is intentionally omitted per this cell's docstring,
+        # but the pointwise activation is cheap and doesn't need a temporal
+        # window — leaving u unactivated makes the SSM's input path purely
+        # linear, which the paper's formulation does not do.
+        u = jax.nn.silu(self.input_proj(x))
         gate = jax.nn.silu(self.gate_proj(x))
 
         delta = jnp.clip(
@@ -143,6 +179,52 @@ class MambaCell(nnx.Module):
         return out, new_h
 
 
+class EngramCellSparse(nnx.Module):
+    def __init__(
+        self,
+        query_size: int,
+        num_slots: int,
+        *,
+        top_k: int = 2,
+        hebbian_lr: float = 0.1,
+        rngs: nnx.Rngs,
+    ):
+        self.num_slots = num_slots
+        self.query_size = query_size
+        self.top_k = top_k
+        self.hebbian_lr = hebbian_lr
+        self.key_proj = nnx.Linear(query_size, query_size, use_bias=False, rngs=rngs)
+        self.excitability = nnx.Param(jnp.zeros((num_slots,)))
+
+    def init_slots(self, batch_size: int = 1) -> jax.Array:
+        return jnp.zeros((batch_size, self.num_slots, self.query_size))
+
+    def __call__(self, slots: jax.Array, h_local: jax.Array):
+        key = self.key_proj(h_local)
+        key_n = key / (jnp.linalg.norm(key, axis=-1, keepdims=True) + 1e-8)
+        slots_n = slots / (jnp.linalg.norm(slots, axis=-1, keepdims=True) + 1e-8)
+        similarity = jnp.einsum("bd,bnd->bn", key_n, slots_n) / jnp.sqrt(
+            self.query_size
+        )
+
+        score = similarity + self.excitability.value[None, :]
+        kth_val = jnp.sort(score, axis=-1)[:, -self.top_k][:, None]
+        engram = (score >= kth_val).astype(jnp.float32)  # the recruited cells
+
+        # FIX: normalize by actual recruited count, not fixed top_k (ties can inflate it)
+        count = jnp.sum(engram, axis=-1, keepdims=True) + 1e-8
+        read = jnp.sum(engram[..., None] * slots, axis=1) / count
+
+        trace = jnp.einsum("bn,bd->bnd", engram, h_local)
+        # FIX: decay gated by engram — unselected slots are left untouched, not shrunk.
+        new_slots = jax.lax.stop_gradient(
+            (1.0 - self.hebbian_lr * engram[..., None]) * slots
+            + self.hebbian_lr * trace
+        )
+
+        return read, new_slots
+
+
 class Encoder(nnx.Module):
     """CNN Encoder. Converts image to embedding: x -> e"""
 
@@ -162,7 +244,7 @@ class Encoder(nnx.Module):
     def __call__(self, image: jax.Array) -> jax.Array:
         # FIX: caller is always responsible for the batch dim.
         # The silent x[None,...] guard is removed — shapes must be explicit.
-        # Expected input: (B, H, W, C) float32 already normalised [0,1].
+        # Expected input: (B, H, W, C) float32 already normalized [0,1].
         x = image.astype(jnp.float32) / 255.0
         x = nnx.relu(self.conv1(x))
         x = nnx.relu(self.conv2(x))
@@ -227,7 +309,7 @@ class RSSM(nnx.Module):
         self.deter_size = deter_size
         self.action_size = action_size
         self.stoch_size = latent_dim * categ_num
-        self.gru = GRUCell(self.stoch_size + action_size, deter_size, rngs=rngs)
+        self.gru = MambaCell(self.stoch_size + action_size, deter_size, rngs=rngs)
         self.prior = nnx.Linear(deter_size, latent_dim * categ_num, rngs=rngs)
         self.posterior = nnx.Linear(
             deter_size + embed_size, latent_dim * categ_num, rngs=rngs
@@ -345,12 +427,12 @@ class WorldModel(nnx.Module):
     def sequence_step(
         self, prev_state: RSSMState, action: jax.Array, embed: jax.Array = None
     ) -> RSSMState:
-        h, _ = self.rssm.gru(
+        _, h = self.rssm.gru(
             prev_state.deter, jnp.concatenate([prev_state.stoch, action], axis=-1)
         )
 
         # If embed was supplied, use_posterior; otherwise use_prior.
-        # We materialise the condition as a concrete bool outside jit so the
+        # We materialize the condition as a concrete bool outside jit so the
         # branch selection happens at trace time, which is fine for this loop.
         if embed is not None:
             z, _ = self.posterior(h, embed)

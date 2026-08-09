@@ -6,12 +6,13 @@ import optax
 from flax import nnx
 from minigrid.wrappers import RGBImgObsWrapper
 
-from minigrid_imagera.wm.nets import WorldModel
+from minigrid_imagera.wm.nets import RSSMState, WorldModel
 from minigrid_imagera.wm.utils import (
     plot_conv_features,
     plot_original_vs_reconstruction,
     plot_reconstruction_sequence,
     plot_reconstruction_gif,
+    plot_learning_losses,
     save_model,
 )
 from minigrid_imagera.wm.losses import train_step  # , world_model_loss
@@ -42,7 +43,7 @@ if __name__ == "__main__":
     observation, _ = env.reset(seed=SEED + episode)
 
     image_shape = env.observation_space["image"].shape
-    action_size = env.action_space.n
+    action_size = 3  # FIX: for the task only 3 used from `env.action_space.n`
 
     logger.info(f"Observation shape: {image_shape}")
     logger.info(f"Action size:       {action_size}")
@@ -94,7 +95,7 @@ if __name__ == "__main__":
     # Data collection
     # -----------------------------------------------------------
 
-    num_collect = 100_000  # steps in the replay buffer - enough episodes to cover all agent positions many times
+    num_collect = 200_000  # steps in the replay buffer - enough episodes to cover all agent positions many times
     chunk_len = 50  # train on 50-step chunks — matches DreamerV2/V3 practice that uses T=64; 50 is equivalent for short episodes
     observations = []
     actions = []
@@ -179,7 +180,7 @@ if __name__ == "__main__":
     # Training loop
     # -----------------------------------------------------------
 
-    num_train_steps = 500_000  # 5 passes through the buffer on average
+    num_train_steps = 1_000_000  # 5 passes through the buffer on average
     log_every = 1_000  # was 10 — FIX: was `% 1` which printed every step
 
     # FIX: chain adam with gradient clipping at 1000 (V2) / 100 (V3)
@@ -210,6 +211,7 @@ if __name__ == "__main__":
     best_loss = float("inf")
     best_step = 0
     best_state = None
+    log_history = []
 
     for i in range(num_train_steps):
         # Sample a random contiguous chunk from the replay buffer
@@ -226,6 +228,7 @@ if __name__ == "__main__":
             _, best_state = nnx.split(world_model)
 
         if i % log_every == 0:
+            log_history.append({k: float(v) for k, v in log.items()})
             logger.info(
                 f"Step {i:04d}  total={float(loss):.4f}  "
                 f"recon={float(log['reconstruction']):.4f}  "
@@ -255,6 +258,9 @@ if __name__ == "__main__":
 
     recons_chunk = []
     images_chunk = images[:chunk_len]
+    continues_chunk = batch["continues"][
+        :chunk_len
+    ]  # FIX: needed to reset state at episode ends
     state = world_model.rssm.init_state(batch_size=1)
 
     for step in range(chunk_len):
@@ -263,11 +269,17 @@ if __name__ == "__main__":
         embed = world_model.encode(image_t)
         state = world_model.sequence_step(state, action_t, embed)
         recons_chunk.append(world_model.decode(state))
+        # FIX: reset carried state at episode boundaries, matching world_model_loss.
+        state = RSSMState(
+            deter=state.deter * continues_chunk[step],
+            stoch=state.stoch * continues_chunk[step],
+        )
 
     recons_chunk = jnp.concatenate(recons_chunk, axis=0)
     pixel_mse = jnp.mean((recons_chunk - images_chunk.astype(jnp.float32) / 255.0) ** 2)
     logger.info(f"Pixel MSE after training: {float(pixel_mse):.6f}")
 
+    plot_learning_losses(log_every, log_history)
     plot_conv_features(images, world_model)
     plot_original_vs_reconstruction(images_chunk, recons_chunk)
     plot_reconstruction_sequence(images_chunk, recons_chunk)

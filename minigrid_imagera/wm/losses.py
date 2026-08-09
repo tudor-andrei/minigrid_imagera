@@ -82,7 +82,7 @@ def world_model_loss(model: WorldModel, batch: dict):
         embed = model.encode(img_t)
 
         # --- GRU transition: (h_{t-1}, z_{t-1}, a_t) → h_t ---
-        h, _ = model.rssm.gru(
+        _, h = model.rssm.gru(
             state.deter, jnp.concatenate([state.stoch, action_t], axis=-1)
         )
 

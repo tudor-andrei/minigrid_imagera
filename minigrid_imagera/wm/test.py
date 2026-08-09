@@ -77,7 +77,7 @@ def main():
 
     # Use a neutral zero action for the seed transition
     action_t = jnp.zeros((1, action_size))
-    h, _ = world_model.rssm.gru(
+    _, h = world_model.rssm.gru(
         state.deter,
         jnp.concatenate([state.stoch, action_t], axis=-1),
     )

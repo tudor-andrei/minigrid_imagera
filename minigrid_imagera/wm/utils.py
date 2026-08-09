@@ -38,7 +38,7 @@ def save_config(
     tag: str = "best",
 ):
     """
-    Serialise architecture hyperparameters independently of network weights.
+    Serialize architecture hyperparameters independently of network weights.
     Mirrors sac/utils.py save_config — allows config inspection without
     loading the full state, and re-saving config after a weight-only update.
 
@@ -61,7 +61,7 @@ def save_model(
     tag: str = "best",
 ):
     """
-    Serialise model parameters and architecture hyperparameters to disk.
+    Serialize model parameters and architecture hyperparameters to disk.
     Avoids Orbax's NumPy 2.x incompatibility (np.array copy= API change)
     by relying on nnx.split + pickle for the weights.
 
@@ -369,3 +369,100 @@ def plot_imagined_sequence(
     plt.savefig(path, dpi=150, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved imagined sequence → {path}")
+
+
+# -----------------------------------------------------------
+# Training diagnostics
+# -----------------------------------------------------------
+
+
+def plot_learning_losses(
+    log_every: int,
+    log_history: list,
+    val_log_history: list = None,
+    path: str = "minigrid_imagera/logs/figures/learning_losses.png",
+):
+    """
+    Six-panel training diagnostic: total, reconstruction, reward, continue,
+    dynamics KL, and representation KL losses over training steps.
+
+    Args:
+        log_every       : number of steps to log
+        log_history     : list of dicts from train_step (one entry per
+                           logged training step, e.g. every log_every steps)
+        val_log_history : optional list of dicts from world_model_loss on
+                           held-out chunks, same cadence as log_history —
+                           overlaid on the total-loss panel to check
+                           generalization vs the training buffer
+        path            : save destination
+    """
+    _ensure_dir(path)
+
+    steps = np.arange(len(log_history)) * log_every
+    total_loss = [log["total"] for log in log_history]
+    recon_loss = [log["reconstruction"] for log in log_history]
+    reward_loss = [log["reward"] for log in log_history]
+    cont_loss = [log["continue"] for log in log_history]
+    dyn_loss = [log["dynamics"] for log in log_history]
+    repr_loss = [log["representation"] for log in log_history]
+
+    fig, axes = plt.subplots(2, 3, figsize=(14, 6))
+    for ax in axes.flat:
+        ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
+
+    axes[0, 0].set_axisbelow(True)
+    axes[0, 0].grid(True, linestyle="--", alpha=0.5)
+    axes[0, 0].plot(steps, total_loss, lw=0.8, label="train")
+    # FIX: overlay held-out validation loss when available — the training
+    # buffer alone can't reveal whether the model generalizes or memorizes
+    # the single fixed layout.
+    if val_log_history is not None:
+        val_total = [log["total"] for log in val_log_history]
+        axes[0, 0].plot(
+            steps[: len(val_total)], val_total, lw=0.8, color="tab:red", label="val"
+        )
+        axes[0, 0].legend(fontsize=7)
+    axes[0, 0].set_title("Total loss")
+    axes[0, 0].set_xlabel("Training step")
+
+    axes[0, 1].set_axisbelow(True)
+    axes[0, 1].grid(True, linestyle="--", alpha=0.5)
+    axes[0, 1].plot(steps, recon_loss, lw=0.8, color="tab:orange")
+    axes[0, 1].set_title("Reconstruction (MSE)")
+    axes[0, 1].set_xlabel("Training step")
+
+    axes[0, 2].set_axisbelow(True)
+    axes[0, 2].grid(True, linestyle="--", alpha=0.5)
+    axes[0, 2].plot(steps, reward_loss, lw=0.8, color="tab:green")
+    axes[0, 2].set_title("Reward (symlog MSE)")
+    axes[0, 2].set_xlabel("Training step")
+
+    axes[1, 0].set_axisbelow(True)
+    axes[1, 0].grid(True, linestyle="--", alpha=0.5)
+    axes[1, 0].plot(steps, cont_loss, lw=0.8, color="tab:purple")
+    axes[1, 0].set_title("Continue (BCE)")
+    axes[1, 0].set_xlabel("Training step")
+
+    axes[1, 1].set_axisbelow(True)
+    axes[1, 1].grid(True, linestyle="--", alpha=0.5)
+    axes[1, 1].plot(steps, dyn_loss, lw=0.8, color="tab:brown")
+    # FIX: mark the free-nats floor — dyn/repr losses are clipped below this
+    # value, so the flat regions at 1.0 are the floor, not convergence.
+    axes[1, 1].axhline(1.0, color="grey", linestyle=":", lw=0.8, label="free nats")
+    axes[1, 1].legend(fontsize=7)
+    axes[1, 1].set_title("Dynamics KL")
+    axes[1, 1].set_xlabel("Training step")
+
+    axes[1, 2].set_axisbelow(True)
+    axes[1, 2].grid(True, linestyle="--", alpha=0.5)
+    axes[1, 2].plot(steps, repr_loss, lw=0.8, color="tab:pink")
+    axes[1, 2].axhline(1.0, color="grey", linestyle=":", lw=0.8, label="free nats")
+    axes[1, 2].legend(fontsize=7)
+    axes[1, 2].set_title("Representation KL")
+    axes[1, 2].set_xlabel("Training step")
+
+    plt.suptitle("World model training — losses over time", fontsize=11)
+    plt.tight_layout()
+    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    logger.info(f"Saved learning losses → {path}")
