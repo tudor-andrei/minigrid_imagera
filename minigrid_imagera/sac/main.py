@@ -37,7 +37,7 @@ if __name__ == "__main__":
     key = jax.random.PRNGKey(SEED)
     rngs = nnx.Rngs(SEED)
 
-    action_size = env.action_space.n
+    action_size = 3  # FIX: for the task only 3 used from `env.action_space.n`
     observation, _ = env.reset(seed=SEED)
 
     # -----------------------------------------------------------
@@ -95,7 +95,7 @@ if __name__ == "__main__":
 
     state_init = world_model.rssm.init_state(batch_size=1)
     action_t = jnp.zeros((1, action_size))
-    h, _ = world_model.rssm.gru(
+    _, h = world_model.rssm.gru(
         state_init.deter,
         jnp.concatenate([state_init.stoch, action_t], axis=-1),
     )
@@ -154,7 +154,7 @@ if __name__ == "__main__":
 
             state_init = world_model.rssm.init_state(batch_size=1)
             action_t = jnp.zeros((1, action_size))
-            h, _ = world_model.rssm.gru(
+            _, h = world_model.rssm.gru(
                 state_init.deter,
                 jnp.concatenate([state_init.stoch, action_t], axis=-1),
             )
@@ -187,7 +187,8 @@ if __name__ == "__main__":
             logger.info(
                 f"Step {step:06d}  "
                 f"actor={log['actor']:.4f}  "
-                f"c1={log['critic_1']:.4f}  "
+                f"critic_1={log['critic_1']:.4f}  "
+                f"critic_2={log['critic_2']:.4f}  "
                 f"alpha={log['alpha']:.4f}  "
                 f"entropy={log['entropy']:.3f}  "
                 f"avg_score={avg_score:.4f}  "

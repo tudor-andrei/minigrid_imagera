@@ -33,7 +33,7 @@ def save_config(
     tag: str = "best",
 ):
     """
-    Serialise SAC hyperparameters independently of network weights.
+    Serialize SAC hyperparameters independently of network weights.
     Mirrors wm/utils.py save_config — allows config inspection without
     loading the full state, and re-saving config after a weight-only update.
 
@@ -78,7 +78,7 @@ def save_model(
     tag: str = "best",
 ):
     """
-    Serialise SAC agent networks and hyperparameter config to disk.
+    Serialize SAC agent networks and hyperparameter config to disk.
     Mirrors save_model convention from wm/utils.py.
 
     Both 'best' (highest avg imagined score) and 'last' (end of training)
@@ -301,7 +301,7 @@ def plot_policy_sequence(
     path: str = "minigrid_imagera/logs/figures/policy_sequence.png",
 ):
     """
-    Per-step visualisation of a single evaluation episode — the RL analogue
+    Per-step visualization of a single evaluation episode — the RL analogue
     of wm/utils.py plot_reconstruction_sequence.
 
     real_frames has length T+1 (states s_0..s_T, including the terminal frame

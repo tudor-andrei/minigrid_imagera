@@ -84,22 +84,38 @@ class SACAgent:
         self.actor = Actor(state_size, action_size, hidden_size, rngs=rngs)
         self.critic_1 = Critic(state_size, action_size, hidden_size, rngs=rngs)
         self.critic_2 = Critic(state_size, action_size, hidden_size, rngs=rngs)
-        # Target critics — initialised as hard copies, updated via Polyak averaging
+        # Target critics — initialized as hard copies, updated via Polyak averaging
         self.target_1 = Critic(state_size, action_size, hidden_size, rngs=rngs)
         self.target_2 = Critic(state_size, action_size, hidden_size, rngs=rngs)
         self._hard_update()
 
         # --- temperature — automatic entropy tuning ---
         # Target: slightly below maximum discrete entropy log(A)
-        self.target_entropy = 0.98 * np.log(action_size)
+        self.target_entropy = 0.50 * np.log(action_size)
         self.temperature = Temperature()
         self.temp = float(jnp.exp(self.temperature.log_temp.value))
 
         # --- optimisers ---
-        self.actor_opt = nnx.Optimizer(self.actor, optax.adam(lr), wrt=nnx.Param)
-        self.critic_1_opt = nnx.Optimizer(self.critic_1, optax.adam(lr), wrt=nnx.Param)
-        self.critic_2_opt = nnx.Optimizer(self.critic_2, optax.adam(lr), wrt=nnx.Param)
-        self.temp_opt = nnx.Optimizer(self.temperature, optax.adam(lr), wrt=nnx.Param)
+        self.actor_opt = nnx.Optimizer(
+            self.actor,
+            optax.chain(optax.clip_by_global_norm(1.0), optax.adam(lr)),
+            wrt=nnx.Param,
+        )
+        self.critic_1_opt = nnx.Optimizer(
+            self.critic_1,
+            optax.chain(optax.clip_by_global_norm(1.0), optax.adam(lr)),
+            wrt=nnx.Param,
+        )
+        self.critic_2_opt = nnx.Optimizer(
+            self.critic_2,
+            optax.chain(optax.clip_by_global_norm(1.0), optax.adam(lr)),
+            wrt=nnx.Param,
+        )
+        self.temp_opt = nnx.Optimizer(
+            self.temperature,
+            optax.chain(optax.clip_by_global_norm(1.0), optax.adam(lr)),
+            wrt=nnx.Param,
+        )
 
         # --- replay buffer ---
         self.buffer = ReplayBuffer(buffer_capacity, state_size, action_size)
@@ -213,7 +229,11 @@ class SACAgent:
             entropy,
             self.target_entropy,
         )
+        # FIX: clip temperature to a reasonable range to prevent extreme values
         self.temp = float(jnp.exp(self.temperature.log_temp.value))
+        self.temp = float(
+            jnp.clip(jnp.exp(self.temperature.log_temp.value), 0.01, 10.0)
+        )
 
         # --- Polyak update of target critics ---
         self._soft_update()

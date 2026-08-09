@@ -7,7 +7,7 @@ closed-loop counterpart to sac/main.py's open-loop imagination rollout and
 gives an honest measure of policy quality independent of world model error.
 Real environment frames (not decoded imaginations) are used in the policy
 rollout plot so world model reconstruction quality does not confound the
-visual diagnosis of policy behaviour.
+visual diagnosis of policy behavior.
 """
 
 import gymnasium as gym
@@ -24,7 +24,11 @@ from minigrid_imagera.wm.utils import (
 )
 
 from minigrid_imagera.sac.agent import SACAgent
-from minigrid_imagera.sac.utils import load_model, plot_evaluation_curves, plot_policy_sequence
+from minigrid_imagera.sac.utils import (
+    load_model,
+    plot_evaluation_curves,
+    plot_policy_sequence,
+)
 from minigrid_imagera.sac.logs import setup_logging
 
 logger = setup_logging()
@@ -84,7 +88,7 @@ def run_episode(
         embed = world_model.encode(img_t)
 
         # --- GRU transition: (h_{t-1}, z_{t-1}, a_{t-1}) → h_t ---
-        h, _ = world_model.rssm.gru(
+        _, h = world_model.rssm.gru(
             state.deter,
             jnp.concatenate([state.stoch, action_t], axis=-1),
         )
@@ -124,7 +128,7 @@ def run_episode(
     # FIX: record the terminal observation reached by the last action so
     # plot_policy_sequence shows s_T (e.g. agent at the goal), not just
     # s_0 ... s_{T-1}. Without this the final transition's destination state
-    # is never visualised even though its reward and action are plotted.
+    # is never visualized even though its reward and action are plotted.
     if record_first:
         frame_log.append(np.array(observation["image"]))
 
@@ -173,7 +177,7 @@ def run_imagination_episode(
     embed = world_model.encode(img_t)
     action_t = jnp.zeros((1, action_size))
 
-    h, _ = world_model.rssm.gru(
+    _, h = world_model.rssm.gru(
         state.deter,
         jnp.concatenate([state.stoch, action_t], axis=-1),
     )
@@ -244,8 +248,6 @@ def main():
     np.random.seed(SEED)
     rngs = nnx.Rngs(SEED)
 
-    action_size = env.action_space.n
-
     # -----------------------------------------------------------
     # Load world model
     # -----------------------------------------------------------
@@ -268,6 +270,7 @@ def main():
     # Load SAC agent
     # -----------------------------------------------------------
 
+    action_size = wm_config["action_size"]
     state_size = (
         wm_config["deter_size"] + wm_config["latent_dim"] * wm_config["categ_num"]
     )
