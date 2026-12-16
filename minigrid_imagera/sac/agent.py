@@ -72,7 +72,7 @@ class SACAgent:
         lr: float = 3e-4,
         gamma: float = 0.99,
         tau: float = 0.005,
-        buffer_capacity: int = 100_000,
+        buffer_capacity: int = 200_000,  # FIX: was 100,000 — matches the collected from world model.
         *,
         rngs: nnx.Rngs,
     ):
@@ -84,14 +84,14 @@ class SACAgent:
         self.actor = Actor(state_size, action_size, hidden_size, rngs=rngs)
         self.critic_1 = Critic(state_size, action_size, hidden_size, rngs=rngs)
         self.critic_2 = Critic(state_size, action_size, hidden_size, rngs=rngs)
-        # Target critics — initialized as hard copies, updated via Polyak averaging
+        # Target critics — initialised as hard copies, updated via Polyak averaging
         self.target_1 = Critic(state_size, action_size, hidden_size, rngs=rngs)
         self.target_2 = Critic(state_size, action_size, hidden_size, rngs=rngs)
         self._hard_update()
 
         # --- temperature — automatic entropy tuning ---
         # Target: slightly below maximum discrete entropy log(A)
-        self.target_entropy = 0.50 * np.log(action_size)
+        self.target_entropy = 0.5 * np.log(action_size)
         self.temperature = Temperature()
         self.temp = float(jnp.exp(self.temperature.log_temp.value))
 
@@ -229,8 +229,8 @@ class SACAgent:
             entropy,
             self.target_entropy,
         )
-        # FIX: clip temperature to a reasonable range to prevent extreme values
-        self.temp = float(jnp.exp(self.temperature.log_temp.value))
+        # FIX: clip temperature to a reasonable range to prevent extreme values.
+        # self.temp = float(jnp.exp(self.temperature.log_temp.value))
         self.temp = float(
             jnp.clip(jnp.exp(self.temperature.log_temp.value), 0.01, 10.0)
         )
@@ -243,6 +243,6 @@ class SACAgent:
             "critic_2": float(critic_2_loss),
             "actor": float(actor_loss),
             "temperature": float(temperature_loss),
-            "alpha": self.temp,
+            "lambda": self.temp,
             "entropy": float(jnp.mean(entropy)),
         }

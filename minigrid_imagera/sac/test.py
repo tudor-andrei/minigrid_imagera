@@ -26,6 +26,7 @@ from minigrid_imagera.wm.utils import (
 from minigrid_imagera.sac.agent import SACAgent
 from minigrid_imagera.sac.utils import (
     load_model,
+    load_config,
     plot_evaluation_curves,
     plot_policy_sequence,
 )
@@ -72,7 +73,9 @@ def run_episode(
     observation, _ = env.reset(seed=seed)
 
     state = world_model.rssm.init_state(batch_size=1)
-    action_t = jnp.zeros((1, action_size))
+    rng = jax.random.PRNGKey(seed)
+    a0 = int(jax.random.randint(rng, (), 0, action_size))
+    action_t = jax.nn.one_hot(jnp.array([a0]), action_size)
 
     score = 0.0
     steps = 0
@@ -84,11 +87,11 @@ def run_episode(
 
     while not done:
         # --- Encode real observation ---
-        img_t = jnp.array(observation["image"])[None, ...]  # (1, H, W, C)
-        embed = world_model.encode(img_t)
+        image_t = jnp.array(observation["image"])[None, ...]  # (1, H, W, C)
+        embed = world_model.encode(image_t)
 
         # --- GRU transition: (h_{t-1}, z_{t-1}, a_{t-1}) → h_t ---
-        _, h = world_model.rssm.gru(
+        h, _ = world_model.rssm.gru(
             state.deter,
             jnp.concatenate([state.stoch, action_t], axis=-1),
         )
@@ -128,7 +131,7 @@ def run_episode(
     # FIX: record the terminal observation reached by the last action so
     # plot_policy_sequence shows s_T (e.g. agent at the goal), not just
     # s_0 ... s_{T-1}. Without this the final transition's destination state
-    # is never visualized even though its reward and action are plotted.
+    # is never visualised even though its reward and action are plotted.
     if record_first:
         frame_log.append(np.array(observation["image"]))
 
@@ -173,19 +176,28 @@ def run_imagination_episode(
     """
     # --- Seed the RSSM with one real observation (posterior step) ---
     state = world_model.rssm.init_state(batch_size=1)
-    img_t = jnp.array(seed_image)[None, ...]
-    embed = world_model.encode(img_t)
-    action_t = jnp.zeros((1, action_size))
+    image_t = jnp.array(seed_image)[None, ...]
+    embed = world_model.encode(image_t)
+    rng = jax.random.PRNGKey(seed)
+    a0 = int(jax.random.randint(rng, (), 0, action_size))
+    action_t = jax.nn.one_hot(jnp.array([a0]), action_size)
 
-    _, h = world_model.rssm.gru(
+    h, _ = world_model.rssm.gru(
         state.deter,
         jnp.concatenate([state.stoch, action_t], axis=-1),
     )
     z, _ = world_model.posterior(h, embed)
     state = RSSMState(deter=h, stoch=z)
 
+    seed_x_hat = world_model.decode(state)
+    # FIX: decoder output is in [0,1] (sigmoid), not symlog-space — scale
+    # directly to pixel range instead of inverting symlog.
+    # imagined_frames = [np.array(jnp.clip(symexp(seed_x_hat[0]), 0, 255).astype(jnp.uint8))]
+    imagined_frames = [
+        np.array(jnp.clip(seed_x_hat[0] * 255, 0, 255).astype(jnp.uint8))
+    ]
+
     score = 0.0
-    imagined_frames = []
     action_log = []
     reward_log = []
     q_log = []
@@ -216,7 +228,11 @@ def run_imagination_episode(
         r_hat = float(world_model.predict_reward(state).squeeze())
         c_hat = float(jax.nn.sigmoid(world_model.predict_continue(state)).squeeze())
 
-        imagined_frames.append(np.array((x_hat[0] * 255).astype(jnp.uint8)))
+        # FIX: decoder output is in [0,1] — scale directly to pixels.
+        # imagined_frames.append(np.array(jnp.clip(symexp(x_hat[0]), 0, 255).astype(jnp.uint8)))
+        imagined_frames.append(
+            np.array(jnp.clip(x_hat[0] * 255, 0, 255).astype(jnp.uint8))
+        )
         action_log.append(action_idx)
         reward_log.append(r_hat)
         score += r_hat
@@ -228,22 +244,22 @@ def run_imagination_episode(
 
 
 def main():
-
     # -----------------------------------------------------------
     # Hyperparameters
     # -----------------------------------------------------------
 
+    CELL_TYPE = "mamba"  # FIX: must match the trained checkpoint being evaluated
     SEED = 26
-    NUM_EPISODES = 50
-    IMAGINATION_HORIZON = 10  # matches wm/test.py HORIZON
-    GREEDY = True  # argmax policy; set False for stochastic evaluation
     CHECKPOINT = "best"  # 'best' or 'last'
+    NUM_EPISODES = 50
+    IMAGINATION_HORIZON = 50  # matches wm/test.py HORIZON
+    GREEDY = True  # argmax policy; set False for stochastic evaluation
 
     # -----------------------------------------------------------
     # Environment
     # -----------------------------------------------------------
 
-    env = gym.make("MiniGrid-Empty-Random-5x5-v0", render_mode="rgb_array")
+    env = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array")
     env = RGBImgObsWrapper(env)
     np.random.seed(SEED)
     rngs = nnx.Rngs(SEED)
@@ -252,7 +268,7 @@ def main():
     # Load world model
     # -----------------------------------------------------------
 
-    wm_config = load_wm_config()
+    wm_config = load_wm_config(cell_type=CELL_TYPE, tag=CHECKPOINT)
     logger.info(f"Loaded world model config: {wm_config}")
 
     world_model = WorldModel(
@@ -261,27 +277,38 @@ def main():
         categ_num=wm_config["categ_num"],
         deter_size=wm_config["deter_size"],
         action_size=wm_config["action_size"],
+        cell_type=wm_config["cell_type"],
         rngs=rngs,
     )
-    world_model = load_wm_model(world_model)
+    world_model = load_wm_model(world_model, cell_type=CELL_TYPE, tag=CHECKPOINT)
     logger.info("World model restored.")
 
     # -----------------------------------------------------------
     # Load SAC agent
     # -----------------------------------------------------------
 
-    action_size = wm_config["action_size"]
-    state_size = (
+    STATE_SIZE = (
         wm_config["deter_size"] + wm_config["latent_dim"] * wm_config["categ_num"]
     )
+    ACTION_SIZE = wm_config["action_size"]
 
+    sac_config = load_config(
+        cell_type=CELL_TYPE,
+        seed=SEED,
+        tag=CHECKPOINT,
+    )
+
+    # Initialize SAC agent with loaded config
     agent = SACAgent(
-        state_size=state_size,
-        action_size=action_size,
-        hidden_size=256,
+        state_size=STATE_SIZE,
+        action_size=ACTION_SIZE,
+        hidden_size=sac_config["hidden_size"],
+        lr=sac_config["lr"],
+        gamma=sac_config["gamma"],
+        tau=sac_config["tau"],
         rngs=rngs,
     )
-    agent = load_model(agent, tag=CHECKPOINT)
+    agent = load_model(agent, cell_type=CELL_TYPE, seed=SEED, tag=CHECKPOINT)
     logger.info(f"SAC agent restored [{CHECKPOINT}]. Beginning evaluation.")
 
     # -----------------------------------------------------------
@@ -297,15 +324,15 @@ def main():
     first_reward_log = []
     first_q_log = []
 
-    for ep in range(NUM_EPISODES):
-        ep_seed = SEED + ep
-        record = ep == 0  # record frames and Q-values for the first episode only
+    for episode in range(NUM_EPISODES):
+        ep_seed = SEED + episode
+        record = episode == 0  # record frames and Q-values for the first episode only
 
         score, steps, frame_log, action_log, reward_log, q_log = run_episode(
             env,
             world_model,
             agent,
-            action_size,
+            ACTION_SIZE,
             seed=ep_seed,
             greedy=GREEDY,
             record_first=record,
@@ -314,14 +341,14 @@ def main():
         lengths.append(steps)
 
         # Preserve first-episode diagnostic logs before they are overwritten
-        if ep == 0:
+        if episode == 0:
             first_frame_log = frame_log
             first_action_log = action_log
             first_reward_log = reward_log
             first_q_log = q_log
 
         logger.info(
-            f"Episode {ep + 1:03d}  score={score:.4f}  "
+            f"Episode {episode + 1:03d}  score={score:.4f}  "
             f"steps={steps:03d}  actions={action_log}"
         )
 
@@ -349,32 +376,32 @@ def main():
     first_imag_rewards = []
     first_imag_q_log = []
 
-    for ep in range(NUM_EPISODES):
-        observation, _ = env.reset(seed=SEED + ep)
+    for episode in range(NUM_EPISODES):
+        observation, _ = env.reset(seed=SEED + episode)
 
         imag_score, imag_frames, imag_actions, imag_rewards, imag_q_log = (
             run_imagination_episode(
                 world_model,
                 agent,
                 seed_image=observation["image"],
-                action_size=action_size,
+                action_size=ACTION_SIZE,
                 horizon=IMAGINATION_HORIZON,
                 greedy=GREEDY,
-                seed=SEED + ep,
+                seed=SEED + episode,
             )
         )
         imag_scores.append(imag_score)
         imag_lengths.append(len(imag_actions))
 
         # Preserve first-episode diagnostic logs before they are overwritten
-        if ep == 0:
+        if episode == 0:
             first_imag_frames = imag_frames
             first_imag_actions = imag_actions
             first_imag_rewards = imag_rewards
             first_imag_q_log = imag_q_log
 
         logger.info(
-            f"Imagination episode {ep + 1:03d}  score={imag_score:.4f}  "
+            f"Imagination episode {episode + 1:03d}  score={imag_score:.4f}  "
             f"steps={len(imag_actions):03d}  actions={imag_actions}"
         )
 

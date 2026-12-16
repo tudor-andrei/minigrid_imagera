@@ -72,7 +72,7 @@ def temperature_loss(
     Drives policy entropy toward target_entropy = log(action_size) * 0.98.
     """
     # FIX: removed leading minus and exponentiate log_temp — was maximizing divergence
-    # from target_entropy instead of minimizing it, causing alpha to invert-collapse,
+    # from target_entropy instead of minimizing it, causing lambda to invert-collapse,
     # and differentiating log_temp linearly, drifting from the literal formula.
     return jnp.mean(jnp.exp(log_temp) * jax.lax.stop_gradient(entropy - target_entropy))
 
