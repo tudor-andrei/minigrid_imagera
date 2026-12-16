@@ -43,8 +43,16 @@ class S4Cell(nnx.Module):
         # roughly constant — only the dropped imaginary/oscillatory term grows
         # with n. Bounding to [1, 16] keeps a HiPPO-like spread of timescales
         # without collapsing half the state.
-        hippo_diag = jnp.linspace(1.0, 16.0, hidden_size, dtype=jnp.float32)
-        self.A_log = nnx.Param(jnp.log(hippo_diag))
+        # hippo_diag = jnp.linspace(1.0, 16.0, hidden_size, dtype=jnp.float32)
+        # self.A_log = nnx.Param(jnp.log(hippo_diag))
+        # FIX: HiPPO-LegS diagonal approximation for S4D: A_n = -(n + 0.5).
+        # The inverse-frequency spacing encodes the Legendre polynomial hierarchy
+        # that gives S4 its long-range memory properties.
+        n = jnp.arange(hidden_size, dtype=jnp.float32)
+        A_magnitude = n + 0.5  # HiPPO-LegS inverse-frequency law
+        scale = 16.0 / hidden_size  # keeps max |A| ~ 16 regardless of size
+        A_init = -scale * A_magnitude  # negative for decay
+        self.A_log = nnx.Param(jnp.log(-A_init))  # log(|A|), since A < 0
 
         self.B = nnx.Param(jax.random.normal(rngs.params(), (hidden_size,)) * 0.1)
 
@@ -66,6 +74,8 @@ class S4Cell(nnx.Module):
         self.delta_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
         self.input_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
         self.output_proj = nnx.Linear(hidden_size, hidden_size, rngs=rngs)
+        # FIX: add output layer normalization for stability.
+        self.output_norm = nnx.LayerNorm(hidden_size, rngs=rngs)
 
     def __call__(self, h: jax.Array, x: jax.Array):
         u = self.input_proj(x)
@@ -81,18 +91,19 @@ class S4Cell(nnx.Module):
         dA = delta * A
         A_bar = jnp.exp(dA)
 
-        # Exact diagonal zero-order hold discretization.
+        # FIX: exact diagonal zero-order hold discretization, when
+        # near zero falls back to the Taylor series approximation limit.
         B_bar = jnp.where(
             jnp.abs(dA) > 1e-6,
             (jnp.expm1(dA) / A) * self.B.value,
             delta * self.B.value,
         )
 
-        new_h = A_bar * h + B_bar * u
-        y = self.C.value * new_h + self.D.value * u
-        out = self.output_proj(y)
+        ssm_h = A_bar * h + B_bar * u
+        y = self.C.value * ssm_h + self.D.value * u
+        new_h = self.output_norm(self.output_proj(y))
 
-        return out, new_h
+        return new_h, new_h
 
 
 class MambaCell(nnx.Module):
@@ -116,8 +127,16 @@ class MambaCell(nnx.Module):
         # roughly constant — only the dropped imaginary/oscillatory term grows
         # with n. Bounding to [1, 16] keeps a HiPPO-like spread of timescales
         # without collapsing half the state.
-        hippo_diag = jnp.linspace(1.0, 16.0, hidden_size, dtype=jnp.float32)
-        self.A_log = nnx.Param(jnp.log(hippo_diag))
+        # hippo_diag = jnp.linspace(1.0, 16.0, hidden_size, dtype=jnp.float32)
+        # self.A_log = nnx.Param(jnp.log(hippo_diag))
+        # FIX: Mamba's official initialization is A_n = -(n + 1), derived
+        # from the same HiPPO-LegS framework but with a simpler diagonal
+        # law than S4D.
+        n = jnp.arange(hidden_size, dtype=jnp.float32)
+        A_magnitude = n + 1.0  # Mamba HiPPO-LegS law
+        scale = 16.0 / hidden_size  # keeps max |A| ~ 16
+        A_init = -scale * A_magnitude  # negative for decay
+        self.A_log = nnx.Param(jnp.log(-A_init))  # log(|A|), since A < 0
 
         self.D = nnx.Param(jnp.ones((hidden_size,)))
 
@@ -132,12 +151,14 @@ class MambaCell(nnx.Module):
         )
         self.delta_bias = nnx.Param(delta_init + jnp.log(-jnp.expm1(-delta_init)))
 
-        self.input_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
-        self.gate_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
         self.delta_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
+        self.input_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
+        self.output_proj = nnx.Linear(hidden_size, hidden_size, rngs=rngs)
+        self.gate_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
         self.B_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
         self.C_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
-        self.output_proj = nnx.Linear(hidden_size, hidden_size, rngs=rngs)
+        # FIX: add output layer normalization for stability.
+        self.output_norm = nnx.LayerNorm(hidden_size, rngs=rngs)
 
     def __call__(self, h: jax.Array, x: jax.Array):
         # FIX: Mamba applies SiLU to the (conv+)projected input before it enters
@@ -162,9 +183,6 @@ class MambaCell(nnx.Module):
         dA = delta * A
         A_bar = jnp.exp(dA)
 
-        # Conceptual Euler discretization.
-        # The full Mamba implementation uses a more accurate ZOH formulation.
-        # B_bar = delta * B
         # FIX: exact diagonal zero-order hold discretization.
         B_bar = jnp.where(
             jnp.abs(dA) > 1e-6,
@@ -172,11 +190,11 @@ class MambaCell(nnx.Module):
             delta * B,
         )
 
-        new_h = A_bar * h + B_bar * u
-        y = C * new_h + self.D.value * u
-        out = self.output_proj(gate * y)
+        ssm_h = A_bar * h + B_bar * u
+        y = C * ssm_h + self.D.value * u
+        new_h = self.output_norm(self.output_proj(gate * y))
 
-        return out, new_h
+        return new_h, new_h
 
 
 class EngramCellSparse(nnx.Module):
@@ -211,7 +229,7 @@ class EngramCellSparse(nnx.Module):
         kth_val = jnp.sort(score, axis=-1)[:, -self.top_k][:, None]
         engram = (score >= kth_val).astype(jnp.float32)  # the recruited cells
 
-        # FIX: normalize by actual recruited count, not fixed top_k (ties can inflate it)
+        # FIX: normalize by actual recruited count, not fixed top_k (ties can inflate it).
         count = jnp.sum(engram, axis=-1, keepdims=True) + 1e-8
         read = jnp.sum(engram[..., None] * slots, axis=1) / count
 
@@ -244,7 +262,9 @@ class Encoder(nnx.Module):
     def __call__(self, image: jax.Array) -> jax.Array:
         # FIX: caller is always responsible for the batch dim.
         # The silent x[None,...] guard is removed — shapes must be explicit.
-        # Expected input: (B, H, W, C) float32 already normalized [0,1].
+        # Expected input: (B, H, W, C) float32 already normalised [0,1].
+        # FIX: DreamerV3 scales image observations to [0,1]; symlog is for vectors/rewards.
+        # x = symlog(image.astype(jnp.float32))
         x = image.astype(jnp.float32) / 255.0
         x = nnx.relu(self.conv1(x))
         x = nnx.relu(self.conv2(x))
@@ -288,7 +308,8 @@ class Decoder(nnx.Module):
         x = nnx.relu(self.deconv1(x))
         x = nnx.relu(self.deconv2(x))
         x = self.deconv3(x)
-        return jax.nn.sigmoid(x)  # (B, H, W, 3) in [0,1]
+        return jax.nn.sigmoid(x)  # (B, H, W, 3), linear output, trained toward [0,1]
+        return x
 
 
 class RSSM(nnx.Module):
@@ -299,6 +320,7 @@ class RSSM(nnx.Module):
         categ_num: int,
         deter_size: int,
         action_size: int,
+        cell_type: str,
         *,
         rngs: nnx.Rngs,
     ):
@@ -309,7 +331,8 @@ class RSSM(nnx.Module):
         self.deter_size = deter_size
         self.action_size = action_size
         self.stoch_size = latent_dim * categ_num
-        self.gru = MambaCell(self.stoch_size + action_size, deter_size, rngs=rngs)
+        cell_cls = {"gru": GRUCell, "s4": S4Cell, "mamba": MambaCell}[cell_type]
+        self.gru = cell_cls(self.stoch_size + action_size, deter_size, rngs=rngs)
         self.prior = nnx.Linear(deter_size, latent_dim * categ_num, rngs=rngs)
         self.posterior = nnx.Linear(
             deter_size + embed_size, latent_dim * categ_num, rngs=rngs
@@ -385,6 +408,7 @@ class WorldModel(nnx.Module):
         categ_num: int,
         deter_size: int,
         action_size: int,
+        cell_type: str,
         *,
         rngs: nnx.Rngs,
     ):
@@ -393,7 +417,13 @@ class WorldModel(nnx.Module):
         stoch_size = latent_dim * categ_num
         self.encoder = Encoder(embed_size, rngs=rngs)
         self.rssm = RSSM(
-            embed_size, latent_dim, categ_num, deter_size, action_size, rngs=rngs
+            embed_size,
+            latent_dim,
+            categ_num,
+            deter_size,
+            action_size,
+            cell_type=cell_type,
+            rngs=rngs,
         )
         self.decoder = Decoder(stoch_size, deter_size, embed_size, rngs=rngs)
         self.reward_predictor = RewardPredictor(stoch_size, deter_size, rngs=rngs)
@@ -427,12 +457,12 @@ class WorldModel(nnx.Module):
     def sequence_step(
         self, prev_state: RSSMState, action: jax.Array, embed: jax.Array = None
     ) -> RSSMState:
-        _, h = self.rssm.gru(
+        h, _ = self.rssm.gru(
             prev_state.deter, jnp.concatenate([prev_state.stoch, action], axis=-1)
         )
 
         # If embed was supplied, use_posterior; otherwise use_prior.
-        # We materialize the condition as a concrete bool outside jit so the
+        # We materialise the condition as a concrete bool outside jit so the
         # branch selection happens at trace time, which is fine for this loop.
         if embed is not None:
             z, _ = self.posterior(h, embed)

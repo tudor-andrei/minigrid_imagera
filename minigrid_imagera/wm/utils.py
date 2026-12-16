@@ -35,10 +35,11 @@ def _ensure_dir(path: str):
 def save_config(
     config: dict,
     path: str = "minigrid_imagera/logs/checkpoints/wm",
+    cell_type: str = "gru",
     tag: str = "best",
 ):
     """
-    Serialize architecture hyperparameters independently of network weights.
+    Serialise architecture hyperparameters independently of network weights.
     Mirrors sac/utils.py save_config — allows config inspection without
     loading the full state, and re-saving config after a weight-only update.
 
@@ -47,21 +48,44 @@ def save_config(
         path   : checkpoint root directory
         tag    : 'best' or 'last'
     """
-    abs_path = os.path.abspath(os.path.join(path, tag))
+    abs_path = os.path.abspath(os.path.join(path, cell_type, tag))
     os.makedirs(abs_path, exist_ok=True)
     with open(os.path.join(abs_path, "config.pkl"), "wb") as f:
         pickle.dump(config, f)
     logger.info(f"Saved model config     [{tag}] → {abs_path}/config.pkl")
 
 
+def load_config(
+    path: str = "minigrid_imagera/logs/checkpoints/wm",
+    cell_type: str = "gru",
+    tag: str = "best",
+) -> dict:
+    """
+    Load the architecture hyperparameters saved alongside a checkpoint.
+
+    Args:
+        path : checkpoint root directory
+        tag  : 'best' or 'last'
+
+    Returns:
+        config : dict of architecture hyperparameters
+    """
+    abs_path = os.path.join(os.path.abspath(path), cell_type, tag, "config.pkl")
+    with open(abs_path, "rb") as f:
+        config = pickle.load(f)
+    logger.info(f"Loaded model config    [{tag}] ← {abs_path}")
+    return config
+
+
 def save_model(
     world_model: WorldModel,
     config: dict,
     path: str = "minigrid_imagera/logs/checkpoints/wm",
+    cell_type: str = "gru",
     tag: str = "best",
 ):
     """
-    Serialize model parameters and architecture hyperparameters to disk.
+    Serialise model parameters and architecture hyperparameters to disk.
     Avoids Orbax's NumPy 2.x incompatibility (np.array copy= API change)
     by relying on nnx.split + pickle for the weights.
 
@@ -80,7 +104,7 @@ def save_model(
         path        : checkpoint root directory
         tag         : 'best' or 'last'
     """
-    abs_path = os.path.abspath(os.path.join(path, tag))
+    abs_path = os.path.abspath(os.path.join(path, cell_type, tag))
     os.makedirs(abs_path, exist_ok=True)
 
     _, state = nnx.split(world_model)
@@ -93,30 +117,10 @@ def save_model(
     logger.info(f"Saved model config     [{tag}] → {abs_path}/config.pkl")
 
 
-def load_config(
-    path: str = "minigrid_imagera/logs/checkpoints/wm",
-    tag: str = "best",
-) -> dict:
-    """
-    Load the architecture hyperparameters saved alongside a checkpoint.
-
-    Args:
-        path : checkpoint root directory
-        tag  : 'best' or 'last'
-
-    Returns:
-        config : dict of architecture hyperparameters
-    """
-    abs_path = os.path.join(os.path.abspath(path), tag, "config.pkl")
-    with open(abs_path, "rb") as f:
-        config = pickle.load(f)
-    logger.info(f"Loaded model config    [{tag}] ← {abs_path}")
-    return config
-
-
 def load_model(
     world_model: WorldModel,
     path: str = "minigrid_imagera/logs/checkpoints/wm",
+    cell_type: str = "gru",
     tag: str = "best",
 ) -> WorldModel:
     """
@@ -130,13 +134,59 @@ def load_model(
     Returns:
         world_model : same instance with weights restored
     """
-    abs_path = os.path.join(os.path.abspath(path), tag, "state.pkl")
+    abs_path = os.path.join(os.path.abspath(path), cell_type, tag, "state.pkl")
     graphdef, _ = nnx.split(world_model)
     with open(abs_path, "rb") as f:
         state = pickle.load(f)
     world_model = nnx.merge(graphdef, state)
     logger.info(f"Loaded model checkpoint [{tag}] ← {abs_path}")
     return world_model
+
+
+def save_logs(
+    log_history: list,
+    path: str = "minigrid_imagera/logs/checkpoints/wm",
+    cell_type: str = "gru",
+    tag: str = "best",
+):
+    """
+    Serialise the per-step training log history for later comparison across
+    RSSM transition cells (GRU / S4 / Mamba).
+
+    FIX: new function — mirrors save_config's path/tag convention but keys
+    the checkpoint subdir on cell_type so runs don't overwrite each other.
+
+    Args:
+        log_history : list of dicts from train_step, one entry per log_every steps
+        cell_type   : "gru", "s4", or "mamba" — identifies which RSSM cell was used
+        path        : checkpoint root directory
+        tag         : 'best' or 'last'
+    """
+    abs_path = os.path.abspath(os.path.join(path, cell_type, tag))
+    os.makedirs(abs_path, exist_ok=True)
+    with open(os.path.join(abs_path, "log_history.pkl"), "wb") as f:
+        pickle.dump(log_history, f)
+    logger.info(
+        f"Saved log history      [{cell_type}/{tag}] → {abs_path}/log_history.pkl"
+    )
+
+
+def load_logs(
+    path: str = "minigrid_imagera/logs/checkpoints/wm",
+    cell_type: str = "gru",
+    tag: str = "best",
+) -> list:
+    """
+    Restore a saved log_history for a given cell type — used to overlay
+    GRU vs S4 vs Mamba training curves in a comparison plot.
+
+    FIX: new function — counterpart to save_logs.
+    """
+    abs_path = os.path.join(os.path.abspath(path), cell_type, tag, "log_history.pkl")
+    with open(abs_path, "rb") as f:
+        log_history = pickle.load(f)
+    logger.info(f"Loaded log history     [{cell_type}/{tag}] ← {abs_path}")
+    return log_history
 
 
 # -----------------------------------------------------------
@@ -153,7 +203,10 @@ def plot_conv_features(
     _ensure_dir(path)
 
     # FIX: encoder now requires (B, H, W, C) — add batch dim explicitly.
-    image = images[-1][None, ...]  # (1, H, W, C)
+    # FIX: scaling [0,1] pixels for images instead of symlog.
+    # image       = images[-1][None, ...]                               # (1, H, W, C)
+    # image       = symlog(images[-1][None, ...].astype(jnp.float32))
+    image = images[-1][None, ...].astype(jnp.float32) / 255.0
     conv1_feats = nnx.relu(world_model.encoder.conv1(image))[0]  # (H', W', 32)
 
     num_to_plot = min(16, conv1_feats.shape[-1])
@@ -170,7 +223,7 @@ def plot_conv_features(
             ax.axis("off")
 
     plt.tight_layout()
-    plt.savefig(path, dpi=300, bbox_inches="tight")
+    plt.savefig(path, dpi=600, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved conv features → {path}")
 
@@ -184,7 +237,10 @@ def plot_original_vs_reconstruction(
     _ensure_dir(path)
 
     original = images[-1]  # (H, W, C) uint8
-    recon = (recons[-1] * 255).astype(jnp.uint8)  # (H, W, C) uint8
+    # FIX: scaling in [0,1] pixels for images instead of symlog.
+    # recon    = (recons[-1] * 255).astype(jnp.uint8)  # (H, W, C) uint8
+    # recon    = jnp.clip(symexp(recons[-1]), 0, 255).astype(jnp.uint8)
+    recon = jnp.clip(recons[-1] * 255, 0, 255).astype(jnp.uint8)
 
     fig, axes = plt.subplots(1, 2, figsize=(8, 4))
     axes[0].imshow(original)
@@ -195,7 +251,7 @@ def plot_original_vs_reconstruction(
     axes[1].axis("off")
 
     plt.tight_layout()
-    plt.savefig(path, dpi=300, bbox_inches="tight")
+    plt.savefig(path, dpi=600, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved reconstruction → {path}")
 
@@ -240,7 +296,10 @@ def plot_reconstruction_sequence(
         axes[0, col].set_title(f"t={t}", fontsize=7)
 
         # --- reconstruction ---
-        axes[1, col].imshow((recons[t] * 255).astype(jnp.uint8))
+        # FIX: scaling in [0,1] pixels for images instead of symlog.
+        # axes[1, col].imshow((recons[t] * 255).astype(jnp.uint8))
+        # axes[1, col].imshow(jnp.clip(symexp(recons[t]), 0, 255).astype(jnp.uint8))
+        axes[1, col].imshow(jnp.clip(recons[t] * 255, 0, 255).astype(jnp.uint8))
         axes[1, col].axis("off")
 
     # Row labels on the leftmost column only
@@ -249,7 +308,7 @@ def plot_reconstruction_sequence(
 
     plt.suptitle("Dynamics rollout — original vs reconstruction", fontsize=10, y=1.02)
     plt.tight_layout()
-    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.savefig(path, dpi=600, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved reconstruction sequence → {path}")
 
@@ -277,7 +336,9 @@ def plot_reconstruction_gif(
 
     for t in range(T):
         original = np.array(images[t])  # (H, W, C) uint8
-        recon = np.array((recons[t] * 255).astype(jnp.uint8))  # (H, W, C) uint8
+        # FIX: scaling in [0,1] pixels for images instead of symlog.
+        # recon     = np.array((recons[t] * 255).astype(jnp.uint8))  # (H, W, C) uint8
+        recon = np.array(jnp.clip(recons[t] * 255, 0, 255).astype(jnp.uint8))
 
         # Stack side by side with a 2-pixel white separator
         H, W, C = original.shape
@@ -366,7 +427,7 @@ def plot_imagined_sequence(
         f"Imagination rollout — {H_steps}-step prior-only dynamics", fontsize=10, y=1.02
     )
     plt.tight_layout()
-    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.savefig(path, dpi=600, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved imagined sequence → {path}")
 
@@ -376,26 +437,33 @@ def plot_imagined_sequence(
 # -----------------------------------------------------------
 
 
+def _set_robust_ylim(ax, values, pad=0.12, quantiles=(0.001, 0.999)):
+    """Set y-limits from robust quantiles with a small visual margin."""
+    values = np.asarray(values, dtype=float)
+    values = values[np.isfinite(values)]
+
+    if len(values) == 0:
+        return
+
+    lo, hi = np.quantile(values, quantiles)
+
+    # Handle nearly constant curves
+    if np.isclose(lo, hi):
+        delta = max(abs(lo) * 0.05, 1e-3)
+        ax.set_ylim(lo - delta, hi + delta)
+        return
+
+    margin = (hi - lo) * pad
+    ax.set_ylim(lo - margin, hi + margin)
+
+
 def plot_learning_losses(
     log_every: int,
     log_history: list,
     val_log_history: list = None,
     path: str = "minigrid_imagera/logs/figures/learning_losses.png",
+    window: int = 20,
 ):
-    """
-    Six-panel training diagnostic: total, reconstruction, reward, continue,
-    dynamics KL, and representation KL losses over training steps.
-
-    Args:
-        log_every       : number of steps to log
-        log_history     : list of dicts from train_step (one entry per
-                           logged training step, e.g. every log_every steps)
-        val_log_history : optional list of dicts from world_model_loss on
-                           held-out chunks, same cadence as log_history —
-                           overlaid on the total-loss panel to check
-                           generalization vs the training buffer
-        path            : save destination
-    """
     _ensure_dir(path)
 
     steps = np.arange(len(log_history)) * log_every
@@ -406,63 +474,146 @@ def plot_learning_losses(
     dyn_loss = [log["dynamics"] for log in log_history]
     repr_loss = [log["representation"] for log in log_history]
 
+    def _smooth(values):
+        values = np.asarray(values, dtype=float)
+        smoothed = np.convolve(values, np.ones(window) / window, mode="valid")
+        return steps[window - 1 :], smoothed
+
     fig, axes = plt.subplots(2, 3, figsize=(14, 6))
     for ax in axes.flat:
         ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
+        ax.set_axisbelow(True)
+        ax.grid(True, linestyle="--", alpha=0.5)
 
-    axes[0, 0].set_axisbelow(True)
-    axes[0, 0].grid(True, linestyle="--", alpha=0.5)
-    axes[0, 0].plot(steps, total_loss, lw=0.8, label="train")
-    # FIX: overlay held-out validation loss when available — the training
-    # buffer alone can't reveal whether the model generalizes or memorizes
-    # the single fixed layout.
+    total_x, total_y = _smooth(total_loss)
+    axes[0, 0].plot(total_x, total_y, lw=0.8, label="train")
     if val_log_history is not None:
         val_total = [log["total"] for log in val_log_history]
-        axes[0, 0].plot(
-            steps[: len(val_total)], val_total, lw=0.8, color="tab:red", label="val"
-        )
+        val_x, val_y = _smooth(val_total)
+        axes[0, 0].plot(val_x, val_y, lw=0.8, color="tab:red", label="val")
         axes[0, 0].legend(fontsize=7)
+    _set_robust_ylim(axes[0, 0], total_y)
     axes[0, 0].set_title("Total loss")
     axes[0, 0].set_xlabel("Training step")
 
-    axes[0, 1].set_axisbelow(True)
-    axes[0, 1].grid(True, linestyle="--", alpha=0.5)
-    axes[0, 1].plot(steps, recon_loss, lw=0.8, color="tab:orange")
+    recon_x, recon_y = _smooth(recon_loss)  # FIX
+    axes[0, 1].plot(recon_x, recon_y, lw=0.8, color="tab:orange")
+    _set_robust_ylim(axes[0, 1], recon_y)  # FIX
     axes[0, 1].set_title("Reconstruction (MSE)")
     axes[0, 1].set_xlabel("Training step")
 
-    axes[0, 2].set_axisbelow(True)
-    axes[0, 2].grid(True, linestyle="--", alpha=0.5)
-    axes[0, 2].plot(steps, reward_loss, lw=0.8, color="tab:green")
+    reward_x, reward_y = _smooth(reward_loss)  # FIX
+    axes[0, 2].plot(reward_x, reward_y, lw=0.8, color="tab:green")
+    _set_robust_ylim(axes[0, 2], reward_y)  # FIX
     axes[0, 2].set_title("Reward (symlog MSE)")
     axes[0, 2].set_xlabel("Training step")
 
-    axes[1, 0].set_axisbelow(True)
-    axes[1, 0].grid(True, linestyle="--", alpha=0.5)
-    axes[1, 0].plot(steps, cont_loss, lw=0.8, color="tab:purple")
+    cont_x, cont_y = _smooth(cont_loss)  # FIX
+    axes[1, 0].plot(cont_x, cont_y, lw=0.8, color="tab:purple")
+    _set_robust_ylim(axes[1, 0], cont_y)  # FIX
     axes[1, 0].set_title("Continue (BCE)")
     axes[1, 0].set_xlabel("Training step")
 
-    axes[1, 1].set_axisbelow(True)
-    axes[1, 1].grid(True, linestyle="--", alpha=0.5)
-    axes[1, 1].plot(steps, dyn_loss, lw=0.8, color="tab:brown")
-    # FIX: mark the free-nats floor — dyn/repr losses are clipped below this
-    # value, so the flat regions at 1.0 are the floor, not convergence.
+    dyn_x, dyn_y = _smooth(dyn_loss)  # FIX
+    axes[1, 1].plot(dyn_x, dyn_y, lw=0.8, color="tab:brown")
     axes[1, 1].axhline(1.0, color="grey", linestyle=":", lw=0.8, label="free nats")
     axes[1, 1].legend(fontsize=7)
+
+    _set_robust_ylim(axes[1, 1], dyn_y)
+    _, ymax = axes[1, 1].get_ylim()
+    axes[1, 1].set_ylim(1.0 - 0.05, max(ymax, 1.0 + 0.05))
     axes[1, 1].set_title("Dynamics KL")
     axes[1, 1].set_xlabel("Training step")
 
-    axes[1, 2].set_axisbelow(True)
-    axes[1, 2].grid(True, linestyle="--", alpha=0.5)
-    axes[1, 2].plot(steps, repr_loss, lw=0.8, color="tab:pink")
+    repr_x, repr_y = _smooth(repr_loss)  # FIX
+    axes[1, 2].plot(repr_x, repr_y, lw=0.8, color="tab:pink")
     axes[1, 2].axhline(1.0, color="grey", linestyle=":", lw=0.8, label="free nats")
     axes[1, 2].legend(fontsize=7)
+    _set_robust_ylim(axes[1, 2], repr_y)  # FIX
+    _, ymax = axes[1, 2].get_ylim()
+    axes[1, 2].set_ylim(1.0 - 0.05, max(ymax, 1.0 + 0.05))
     axes[1, 2].set_title("Representation KL")
     axes[1, 2].set_xlabel("Training step")
 
     plt.suptitle("World model training — losses over time", fontsize=11)
     plt.tight_layout()
-    plt.savefig(path, dpi=150, bbox_inches="tight")
+    plt.savefig(path, dpi=600, bbox_inches="tight")
     plt.close(fig)
     logger.info(f"Saved learning losses → {path}")
+
+
+def plot_learning_losses_comparison(
+    log_every: int,
+    logs_by_cell: dict,  # {"gru": log_history, "s4": log_history, "mamba": log_history}
+    path: str = "minigrid_imagera/logs/figures/learning_losses_comparison.png",
+    window: int = 20,
+):
+    """
+    Six-panel training diagnostic — same layout as plot_learning_losses —
+    but each panel overlays multiple RSSM cell types instead of a single
+    train/val pair. Correctly labeled per cell type in every panel.
+
+    Args:
+        log_every    : number of steps between logged entries
+        logs_by_cell : dict mapping cell_type name -> log_history list
+                       (as returned by load_logs)
+        path         : save destination
+        window       : moving-average window in logged points
+    """
+    _ensure_dir(path)
+
+    colors = {"gru": "tab:blue", "s4": "tab:orange", "mamba": "tab:green"}
+
+    panels = [
+        ("total", "Total loss"),
+        ("reconstruction", "Reconstruction (MSE)"),
+        ("reward", "Reward (symlog MSE)"),
+        ("continue", "Continue (BCE)"),
+        ("dynamics", "Dynamics KL"),
+        ("representation", "Representation KL"),
+    ]
+
+    fig, axes = plt.subplots(2, 3, figsize=(14, 6))
+    for ax in axes.flat:
+        ax.ticklabel_format(axis="x", style="sci", scilimits=(0, 0), useMathText=True)
+        ax.set_axisbelow(True)
+        ax.grid(True, linestyle="--", alpha=0.5)
+
+    for (key, title), ax in zip(panels, axes.flat):
+        all_values = []
+        for cell_type, log_history in logs_by_cell.items():
+            steps = np.arange(len(log_history)) * log_every
+            values = np.asarray([log[key] for log in log_history])
+            # Moving average
+            values = np.convolve(
+                values,
+                np.ones(window) / window,
+                mode="valid",
+            )
+            steps = steps[window - 1 :]
+            all_values.extend(values)
+            ax.plot(
+                steps,
+                values,
+                lw=0.8,
+                color=colors.get(cell_type),
+                label=cell_type.upper(),
+            )
+
+        _set_robust_ylim(ax, all_values)
+
+        # Free-nats reference line on the two KL panels, matching plot_learning_losses
+        if key in ("dynamics", "representation"):
+            _, ymax = ax.get_ylim()
+            ax.set_ylim(1.0 - 0.05, ymax / (1.0 - 0.05))
+            ax.axhline(1.0, color="grey", linestyle=":", lw=0.8, label="free nats")
+
+        ax.set_title(title)
+        ax.set_xlabel("Training step")
+        ax.legend(fontsize=6)
+
+    plt.suptitle("World model training — GRU vs S4 vs Mamba", fontsize=11)
+    plt.tight_layout()
+    plt.savefig(path, dpi=600, bbox_inches="tight")
+    plt.close(fig)
+    logger.info(f"Saved learning losses comparison → {path}")

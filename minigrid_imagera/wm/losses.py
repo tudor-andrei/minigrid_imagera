@@ -59,13 +59,17 @@ def world_model_loss(model: WorldModel, batch: dict):
     Single-pass rollout computing all losses simultaneously.
     Encoder runs once per step. Returns (total, log_dict).
     """
-    images = batch["images"].astype(jnp.float32) / 255.0
+    # FIX: keep raw pixels — Encoder/Decoder handle symlog internally now.
+    # images = batch["images"].astype(jnp.float32) / 255.0
+    images = batch["images"]
     actions = batch["actions"]
     rewards = batch["rewards"]
     continues = batch["continues"]
 
-    T = images.shape[0]
-    state = model.rssm.init_state(batch_size=1)
+    # FIX: batch is now (B, T, ...) — B is the sampled chunk batch size (was
+    # implicitly 1), T is the chunk length (unchanged).
+    B, T = images.shape[0], images.shape[1]
+    state = model.rssm.init_state(batch_size=B)  # FIX: was batch_size=1
 
     latent_dim = model.latent_dim
     categ_num = model.categ_num
@@ -77,12 +81,12 @@ def world_model_loss(model: WorldModel, batch: dict):
     repr_losses = []
 
     for t in range(T):
-        img_t = images[t][None, ...]
-        action_t = actions[t][None, :]
-        embed = model.encode(img_t)
+        image_t = images[:, t]  # FIX: (B, H, W, C) — was images[t][None, ...] and
+        action_t = actions[:, t]  # (B, action_size) — was actions[t][None, :]
+        embed = model.encode(image_t)
 
         # --- GRU transition: (h_{t-1}, z_{t-1}, a_t) → h_t ---
-        _, h = model.rssm.gru(
+        h, _ = model.rssm.gru(
             state.deter, jnp.concatenate([state.stoch, action_t], axis=-1)
         )
 
@@ -103,15 +107,21 @@ def world_model_loss(model: WorldModel, batch: dict):
         # Reconstruction: plain MSE on normalised pixels.
         # symlog is NOT used here — targets are bounded [0,1] so scale
         # compression is unnecessary and penalises bright pixels (agent, goal).
-        recon_losses.append(jnp.mean((x_hat - img_t) ** 2))
+        # FIX: plain MSE on [0,1] pixels for images.
+        # recon_losses.append(jnp.mean((x_hat - symlog(image_t.astype(jnp.float32))) ** 2))
+        recon_losses.append(
+            jnp.mean((x_hat - image_t.astype(jnp.float32) / 255.0) ** 2)
+        )
 
         # Reward: symlog MSE — rewards can span orders of magnitude across envs.
-        reward_losses.append(jnp.mean((symlog(r_hat) - symlog(rewards[t])) ** 2))
+        reward_losses.append(
+            jnp.mean((symlog(r_hat) - symlog(rewards[:, t])) ** 2)
+        )  # FIX: rewards[:, t]
 
         # Continue: binary cross-entropy on raw logits (numerically stable).
         cont_losses.append(
-            jnp.mean(optax.sigmoid_binary_cross_entropy(logits, continues[t]))
-        )
+            jnp.mean(optax.sigmoid_binary_cross_entropy(logits, continues[:, t]))
+        )  # FIX: continues[:, t]
 
         # Dynamics loss: KL( stop(q) || p ) — trains prior only.
         dyn_losses.append(
@@ -133,9 +143,12 @@ def world_model_loss(model: WorldModel, batch: dict):
 
         # --- episode boundary reset AFTER all predictions ---
         # Zeroes carried state on terminal steps so next step starts fresh.
+        # FIX: continues[:, t] is (B,) now — reshape to (B, 1) to broadcast
+        # correctly against state.deter/stoch (B, feature_dim), was a scalar
+        # broadcasting trivially at B=1.
         state = RSSMState(
-            deter=state.deter * continues[t],
-            stoch=state.stoch * continues[t],
+            deter=state.deter * continues[:, t][:, None],
+            stoch=state.stoch * continues[:, t][:, None],
         )
 
     recon_loss = jnp.mean(jnp.stack(recon_losses))
@@ -161,8 +174,7 @@ def world_model_loss(model: WorldModel, batch: dict):
 @nnx.jit
 def train_step(model: WorldModel, optimizer: nnx.Optimizer, batch: dict):
     (loss, log), grads = nnx.value_and_grad(
-        world_model_loss,
-        has_aux=True,
+        lambda m, b: world_model_loss(m, b), has_aux=True
     )(model, batch)
     optimizer.update(model, grads)
     return loss, log

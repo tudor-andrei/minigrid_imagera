@@ -26,14 +26,16 @@ def main():
     # Hyperparameters
     # -----------------------------------------------------------
 
+    CELL_TYPE = "mamba"
     SEED = 26
+    CHECKPOINT = "best"  # 'best' or 'last'
     HORIZON = 10  # imagination rollout length
 
     # Architecture hyperparameters are restored from the checkpoint's
     # config.pkl (saved by save_wm in main.py) rather than hardcoded
     # here — guarantees the WorldModel shell exactly matches the trained
     # weights regardless of what hyperparameters were used at train time.
-    config = load_config()
+    config = load_config(cell_type=CELL_TYPE, tag=CHECKPOINT)
     logger.info(f"Loaded config: {config}")
 
     # -----------------------------------------------------------
@@ -44,7 +46,6 @@ def main():
     env = RGBImgObsWrapper(env)
 
     np.random.seed(SEED)
-
     rngs = nnx.Rngs(SEED)
     key = jax.random.PRNGKey(SEED)
 
@@ -61,23 +62,26 @@ def main():
         categ_num=config["categ_num"],
         deter_size=config["deter_size"],
         action_size=config["action_size"],
+        cell_type=config["cell_type"],
         rngs=rngs,
     )
-    world_model = load_model(world_model)
+    world_model = load_model(world_model, cell_type=CELL_TYPE, tag=CHECKPOINT)
 
-    action_size = config["action_size"]
+    ACTION_SIZE = config["action_size"]
 
     # -----------------------------------------------------------
     # Seed the RSSM with one real observation (posterior step)
     # -----------------------------------------------------------
 
     state = world_model.rssm.init_state(batch_size=1)
-    img_t = jnp.array(seed_image)[None, ...]  # (1, H, W, C)
-    embed = world_model.encode(img_t)
+    image_t = jnp.array(seed_image)[None, ...]  # (1, H, W, C)
+    embed = world_model.encode(image_t)
 
-    # Use a neutral zero action for the seed transition
-    action_t = jnp.zeros((1, action_size))
-    _, h = world_model.rssm.gru(
+    # FIX: mirror training episode start — zero state, but a real one-hot action (never a zero vector).
+    key, subkey = jax.random.split(key)
+    seed_action = int(jax.random.randint(subkey, (), 0, ACTION_SIZE))
+    action_t = jax.nn.one_hot(jnp.array([seed_action]), ACTION_SIZE)
+    h, _ = world_model.rssm.gru(
         state.deter,
         jnp.concatenate([state.stoch, action_t], axis=-1),
     )
@@ -97,9 +101,9 @@ def main():
     for step in range(HORIZON):
         # Random action — replace with a learned actor when available
         key, subkey = jax.random.split(key)
-        action_idx = int(jax.random.randint(subkey, (), 0, action_size))
+        action_idx = int(jax.random.randint(subkey, (), 0, ACTION_SIZE))
         action_t = jax.nn.one_hot(
-            jnp.array([action_idx]), action_size
+            jnp.array([action_idx]), ACTION_SIZE
         )  # (1, action_size)
 
         # Transition purely in latent space (prior, no observation)
@@ -109,8 +113,17 @@ def main():
         x_hat = world_model.decode(state)  # (1, H, W, 3) in [0,1]
         r_hat = float(world_model.predict_reward(state).squeeze())
         c_hat = float(jax.nn.sigmoid(world_model.predict_continue(state)).squeeze())
+        # FIX: mirror training — zero the carried state after an imagined terminal step.
+        state = RSSMState(
+            deter=state.deter * (c_hat > 0.5),
+            stoch=state.stoch * (c_hat > 0.5),
+        )
 
-        imagined_frames.append(np.array((x_hat[0] * 255).astype(jnp.uint8)))
+        # FIX: decoder output is in [0,1] again instead of symexp; scale to pixel space.
+        # imagined_frames.append(np.array(jnp.clip(symexp(x_hat[0]), 0, 255).astype(jnp.uint8)))
+        imagined_frames.append(
+            np.array(jnp.clip(x_hat[0] * 255, 0, 255).astype(jnp.uint8))
+        )
         imagined_rewards.append(r_hat)
         imagined_conts.append(c_hat)
 
@@ -124,10 +137,7 @@ def main():
     # -----------------------------------------------------------
 
     plot_imagined_sequence(
-        seed_image=seed_image,
-        imagined_frames=imagined_frames,
-        imagined_rewards=imagined_rewards,
-        imagined_conts=imagined_conts,
+        seed_image, imagined_frames, imagined_rewards, imagined_conts
     )
 
     env.close()

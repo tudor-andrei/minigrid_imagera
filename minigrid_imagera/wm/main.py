@@ -14,14 +14,30 @@ from minigrid_imagera.wm.utils import (
     plot_reconstruction_gif,
     plot_learning_losses,
     save_model,
+    save_logs,
 )
-from minigrid_imagera.wm.losses import train_step  # , world_model_loss
+from minigrid_imagera.wm.losses import world_model_loss, train_step
 from minigrid_imagera.wm.logs import setup_logging
 
 logger = setup_logging()
 
 if __name__ == "__main__":
+    CELL_TYPE = "mamba"
     SEED = 26
+    # DreamerV2/V3 categorical latent: latent_dim variables × categ_num classes.
+    # Smaller than DreamerV3's 32*32=1024 but sufficient for a 3x3 grid environment.
+    # Model hyperparameters — scaled for a fixed 40x40 single-layout environment.
+    # DreamerV3 uses much larger models (embed=1024, deter=4096) for general envs.
+    # stoch_size = latent_dim * categ_num = 8 * 8 = 64
+    EMBED_SIZE = 256  # spatial flatten gives 3200 input → 256 output is reasonable
+    LATENT_DIM = 8  # number of categorical variables — DreamerV3 uses 32
+    CATEG_NUM = 8  # number of classes per variable — DreamerV3 uses 32
+    DETER_SIZE = 512  # DreamerV3 uses 4096; 512 is a practical middle ground
+    NUM_COLLECT = 200_000  # steps in the replay buffer - enough episodes to cover all agent positions many times
+    BATCH_SIZE = 10  # FIX: DreamerV3-aligned batch size that uses B=16 — was implicit B=1 (single chunk per step)
+    CHUNK_LEN = 50  # train on 50-step chunks — matches DreamerV2/V3 practice that uses T=64; 50 is equivalent for short episodes.
+    NUM_TRAIN = 1_000_000  # 5 passes through the buffer on average
+    LOG_EVERY = 1_000
 
     # -----------------------------------------------------------
     # Environment
@@ -30,61 +46,43 @@ if __name__ == "__main__":
     env = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array")
     env = RGBImgObsWrapper(env)
 
-    # FIX: seed immediately after creation, before anything else:
     np.random.seed(SEED)
-
     key = jax.random.PRNGKey(SEED)
     rngs = nnx.Rngs(SEED)
 
     env.reset(seed=SEED)
     env.action_space.seed(SEED)
 
-    episode = 0
-    observation, _ = env.reset(seed=SEED + episode)
+    IMAGE_SHAPE = env.observation_space["image"].shape
+    ACTION_SIZE = 3  # FIX: for the task only 3 used from `env.action_space.n`
 
-    image_shape = env.observation_space["image"].shape
-    action_size = 3  # FIX: for the task only 3 used from `env.action_space.n`
-
-    logger.info(f"Observation shape: {image_shape}")
-    logger.info(f"Action size:       {action_size}")
-
-    # DreamerV2/V3 categorical latent: latent_dim variables × categ_num classes.
-    # Smaller than DreamerV3's 32*32=1024 but sufficient for a 3x3 grid environment.
-    # Model hyperparameters — scaled for a fixed 40x40 single-layout environment.
-    # DreamerV3 uses much larger models (embed=1024, deter=4096) for general envs.
-    # stoch_size = latent_dim * categ_num = 8 * 8 = 64
-    embed_size = 256  # spatial flatten gives 3200 input → 256 output is reasonable
-    latent_dim = 8  # number of categorical variables — DreamerV3 uses 32
-    categ_num = 8  # number of classes per variable — DreamerV3 uses 32
-    deter_size = 512  # DreamerV3 uses 4096; 512 is a practical middle ground
+    logger.info(f"Observation shape: {IMAGE_SHAPE}")
+    logger.info(f"Action size:       {ACTION_SIZE}")
 
     # Architecture hyperparameters — saved alongside the checkpoint so test.py
     # can rebuild an identical WorldModel shell without hardcoding these values.
     config = {
-        "embed_size": embed_size,
-        "latent_dim": latent_dim,
-        "categ_num": categ_num,
-        "deter_size": deter_size,
-        "action_size": action_size,
+        "embed_size": EMBED_SIZE,
+        "latent_dim": LATENT_DIM,
+        "categ_num": CATEG_NUM,
+        "deter_size": DETER_SIZE,
+        "action_size": ACTION_SIZE,
+        "cell_type": CELL_TYPE,
     }
 
     world_model = WorldModel(
-        embed_size=embed_size,
-        latent_dim=latent_dim,
-        categ_num=categ_num,
-        deter_size=deter_size,
-        action_size=action_size,
+        embed_size=EMBED_SIZE,
+        latent_dim=LATENT_DIM,
+        categ_num=CATEG_NUM,
+        deter_size=DETER_SIZE,
+        action_size=ACTION_SIZE,
+        cell_type=CELL_TYPE,
         rngs=rngs,
     )
 
     # -----------------------------------------------------------
     # Policy (random for now — placeholder for a real policy)
     # -----------------------------------------------------------
-
-    # def policy(observation: Dict) -> int:
-    #     # FIX: removed the dead `observation["image"]` statement.
-    #     # When you implement a real policy, replace this body.
-    #     return env.action_space.sample()
 
     def policy(key, action_size):
         key, subkey = jax.random.split(key)
@@ -95,32 +93,35 @@ if __name__ == "__main__":
     # Data collection
     # -----------------------------------------------------------
 
-    num_collect = 200_000  # steps in the replay buffer - enough episodes to cover all agent positions many times
-    chunk_len = 50  # train on 50-step chunks — matches DreamerV2/V3 practice that uses T=64; 50 is equivalent for short episodes
+    episode = 0
+    observation, _ = env.reset(seed=SEED + episode)
+
     observations = []
     actions = []
     rewards = []
     continues = []
 
-    for _ in range(num_collect):
-        action, key = policy(key, action_size)
-        observations.append(observation["image"])  # (H, W, C) uint8
+    for _ in range(NUM_COLLECT):
+        action, key = policy(key, ACTION_SIZE)
+        # FIX: append action BEFORE the step and observation.
+        # observations.append(observation["image"])   # OLD: (x_t, a_t, r_t, c_t)
         actions.append(action)
 
         observation, reward, terminated, truncated, _ = env.step(action)
         done = terminated or truncated
+        observations.append(
+            observation["image"]
+        )  # NEW: (H, W, C) uint8 — (a_t, x_{t+1}, r_{t+1}, c_{t+1})
         rewards.append(float(reward))
-        continues.append(0.0 if done else 1.0)  # FIX: explicit float, not bool
+        continues.append(0.0 if done else 1.0)
 
         if done:
             episode += 1
-            observation, _ = env.reset(
-                seed=SEED + episode
-            )  # FIX: unpack correctly (info was unused)
+            observation, _ = env.reset(seed=SEED + episode)
 
     images = jnp.array(observations)  # (T, H, W, C)
     actions = jnp.array(actions)
-    actions = jax.nn.one_hot(actions, action_size)  # (T, action_size)
+    actions = jax.nn.one_hot(actions, ACTION_SIZE)  # (T, action_size)
 
     batch = {
         "images": images,
@@ -140,7 +141,7 @@ if __name__ == "__main__":
     # reward_preds   = []
     # continue_preds = []
     #
-    # for step in range(chunk_len):
+    # for step in range(CHUNK_LEN):
     #     image_t  = images[step][None, ...]    # (1, H, W, C)
     #     action_t = actions[step][None, :]     # (1, action_size)
     #     embed    = world_model.encode(image_t)
@@ -170,7 +171,7 @@ if __name__ == "__main__":
     # Initial loss check — uncomment to verify loss values before training.
     # -----------------------------------------------------------
 
-    # first_chunk    = {k: v[:chunk_len] for k, v in batch.items()}
+    # first_chunk    = {k: v[:CHUNK_LEN] for k, v in batch.items()}
     # total_loss, log = world_model_loss(world_model, first_chunk)
     # print(f"\nInitial losses (first chunk):")
     # for name, val in log.items():
@@ -180,18 +181,15 @@ if __name__ == "__main__":
     # Training loop
     # -----------------------------------------------------------
 
-    num_train_steps = 1_000_000  # 5 passes through the buffer on average
-    log_every = 1_000  # was 10 — FIX: was `% 1` which printed every step
-
     # FIX: chain adam with gradient clipping at 1000 (V2) / 100 (V3)
     # Clipping prevent KL spikes from corrupting encoder/decoder weights during unstable chunks.
     # optimizer = nnx.Optimizer(world_model, optax.chain(optax.clip_by_global_norm(100.0), optax.adam(1e-4)), wrt=nnx.Param)
 
     # FIX: cosine decay schedule — lr starts at 1e-4 and decays to 1e-5 over
-    # num_train_steps. Prevents divergence in late training on a fixed buffer.
+    # NUM_TRAIN. Prevents divergence in late training on a fixed buffer.
     schedule = optax.cosine_decay_schedule(
         init_value=1e-4,
-        decay_steps=num_train_steps,
+        decay_steps=NUM_TRAIN,
         alpha=0.1,  # final lr = init_value * alpha = 1e-5
     )
     optimizer = nnx.Optimizer(
@@ -213,11 +211,18 @@ if __name__ == "__main__":
     best_state = None
     log_history = []
 
-    for i in range(num_train_steps):
-        # Sample a random contiguous chunk from the replay buffer
+    for i in range(NUM_TRAIN):
+        # FIX: sample batch_size independent chunks instead of a single chunk,
+        # so each gradient step averages over B trajectories (was B=1).
         key, subkey = jax.random.split(key)
-        t0 = int(jax.random.randint(subkey, (), 0, T - chunk_len))
-        chunk = {k: v[t0 : t0 + chunk_len] for k, v in batch.items()}
+        t0_keys = jax.random.split(subkey, BATCH_SIZE)
+        t0s = [int(jax.random.randint(k, (), 0, T - CHUNK_LEN)) for k in t0_keys]
+        chunk = {
+            k: jnp.stack(
+                [v[t0 : t0 + CHUNK_LEN] for t0 in t0s], axis=0
+            )  # FIX: (B, chunk_len, ...)
+            for k, v in batch.items()
+        }
 
         loss, log = train_step(world_model, optimizer, chunk)
 
@@ -227,7 +232,7 @@ if __name__ == "__main__":
             best_step = i
             _, best_state = nnx.split(world_model)
 
-        if i % log_every == 0:
+        if i % LOG_EVERY == 0:
             log_history.append({k: float(v) for k, v in log.items()})
             logger.info(
                 f"Step {i:04d}  total={float(loss):.4f}  "
@@ -243,7 +248,8 @@ if __name__ == "__main__":
     # Save last checkpoint before restoring best weights
     # -----------------------------------------------------------
 
-    save_model(world_model, config, tag="last")
+    save_model(world_model, config, cell_type=CELL_TYPE, tag="last")
+    save_logs(log_history, cell_type=CELL_TYPE, tag="last")
 
     # Restore best weights before evaluation and plotting
     logger.info(
@@ -257,13 +263,13 @@ if __name__ == "__main__":
     # -----------------------------------------------------------
 
     recons_chunk = []
-    images_chunk = images[:chunk_len]
+    images_chunk = images[:CHUNK_LEN]
     continues_chunk = batch["continues"][
-        :chunk_len
+        :CHUNK_LEN
     ]  # FIX: needed to reset state at episode ends
     state = world_model.rssm.init_state(batch_size=1)
 
-    for step in range(chunk_len):
+    for step in range(CHUNK_LEN):
         image_t = images[step][None, ...]
         action_t = actions[step][None, :]
         embed = world_model.encode(image_t)
@@ -276,20 +282,23 @@ if __name__ == "__main__":
         )
 
     recons_chunk = jnp.concatenate(recons_chunk, axis=0)
-    pixel_mse = jnp.mean((recons_chunk - images_chunk.astype(jnp.float32) / 255.0) ** 2)
+    # FIX: decoder output is back in [0,1]; scale to pixels instead of symexp.
+    # pixel_mse    = jnp.mean((symexp(recons_chunk) - images_chunk.astype(jnp.float32)) ** 2)
+    pixel_mse = jnp.mean((recons_chunk * 255.0 - images_chunk.astype(jnp.float32)) ** 2)
     logger.info(f"Pixel MSE after training: {float(pixel_mse):.6f}")
 
-    plot_learning_losses(log_every, log_history)
+    plot_learning_losses(LOG_EVERY, log_history)
     plot_conv_features(images, world_model)
     plot_original_vs_reconstruction(images_chunk, recons_chunk)
     plot_reconstruction_sequence(images_chunk, recons_chunk)
-    plot_reconstruction_gif(images[:chunk_len], recons_chunk)
+    plot_reconstruction_gif(images[:CHUNK_LEN], recons_chunk)
 
     # -----------------------------------------------------------
     # Save best checkpoint
     # -----------------------------------------------------------
 
-    save_model(world_model, config, tag="best")
+    save_model(world_model, config, cell_type=CELL_TYPE, tag="best")
+    save_logs(log_history, cell_type=CELL_TYPE, tag="best")
 
     env.close()
     logger.info("\nDone.")
