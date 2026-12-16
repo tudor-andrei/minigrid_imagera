@@ -67,16 +67,16 @@ if __name__ == "__main__":
     CELL_TYPE = (
         "mamba"  # FIX: "gru", "s4", or "mamba" — must match the trained WM's cell_type.
     )
-    SEEDS = [26, 27]  # FIX: multi-seed training — was a single SEED=26 run.
+    SEEDS = [26, 27, 28, 29, 30]  # FIX: multi-seed training — was a single SEED=26 run.
     HORIZON = 10  # imagination rollout length — matches wm/test.py
-    NUM_IMAGINE = 200  # total imagined transitions
-    BATCH_SIZE = 1
+    NUM_IMAGINE = 200_000  # total imagined transitions
+    BATCH_SIZE = 256
     HIDDEN_SIZE = 256
     LR = 3e-4
     GAMMA = 0.99
     TAU = 0.005
-    LOG_EVERY = 1
-    EVALUATE_EVERY = 2  # FIX: periodic real-environment evaluation, matching the
+    LOG_EVERY = 1_000
+    EVALUATE_EVERY = 2_000  # FIX: periodic real-environment evaluation, matching the
     # conventional practices — was missing entirely;
     # "best" was previously judged only on imagined training
     # episodes, never a held-out real-environment rollout.
