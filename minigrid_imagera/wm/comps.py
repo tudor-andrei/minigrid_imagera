@@ -1,25 +1,21 @@
-from minigrid_imagera.wm.utils import load_logs, plot_learning_losses_comparison
 from minigrid_imagera.wm.logs import setup_logging
+from minigrid_imagera.wm.utils import load_logs, plot_learning_losses_comparison
 
 logger = setup_logging()
 
-if __name__ == "__main__":
-    LOG_EVERY = (
-        1_000  # FIX: must match log_every used during the original training runs.
-    )
-    CELL_TYPES = ("gru", "s4", "mamba")
-    TAG = "best"  # or "last"
+LOG_EVERY = 1_000
+CELL_TYPES = ("gru", "s4", "mamba")
+TAG = "best"
+FIGURE_PATH = "minigrid_imagera/logs/figures/learning_losses_comparison.png"
 
-    logs_by_cell = {}
-    for cell_type in CELL_TYPES:
-        logs_by_cell[cell_type] = load_logs(cell_type=cell_type, tag=TAG)
+
+if __name__ == "__main__":
+    logs_by_cell = {
+        cell_type: load_logs(cell_type=cell_type, tag=TAG) for cell_type in CELL_TYPES
+    }
 
     plot_learning_losses_comparison(
         log_every=LOG_EVERY,
         logs_by_cell=logs_by_cell,
-        path="minigrid_imagera/logs/figures/learning_losses_comparison.png",
-    )
-
-    logger.info(
-        "Saved GRU vs S4 vs Mamba comparison → minigrid_imagera/logs/figures/learning_losses_comparison.png"
+        path=FIGURE_PATH,
     )
