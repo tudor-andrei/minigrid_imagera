@@ -17,21 +17,28 @@ if __name__ == "__main__":
             log_history, _, _, eval_avg = load_logs(
                 cell_type=cell_type, seed=seed, tag=TAG
             )
-            all_actor.append([log["actor"] for log in log_history])
+            all_actor.append([l["actor"] for l in log_history])
             all_critic.append(
-                [0.5 * (log["critic_1"] + log["critic_2"]) for log in log_history]
+                [0.5 * (l["critic_1"] + l["critic_2"]) for l in log_history]
             )
-            all_temp.append([log["lambda"] for log in log_history])
+            all_temp.append([l["lambda"] for l in log_history])
             all_eval.append(eval_avg)
 
         min_updates = min(len(a) for a in all_actor)
         min_evals = min(len(e) for e in all_eval)
 
+        # FIX: keep the per-seed arrays so the std can be computed — was mean-only.
+        actor_arr = np.array([a[:min_updates] for a in all_actor])
+        critic_arr = np.array([c[:min_updates] for c in all_critic])
+        temp_arr = np.array([t[:min_updates] for t in all_temp])
+        eval_arr = np.array([e[:min_evals] for e in all_eval])
+
+        # FIX: each entry is now a (mean, std) pair instead of just the mean.
         logs_by_cell[cell_type] = (
-            np.mean([a[:min_updates] for a in all_actor], axis=0),  # actor_avg
-            np.mean([c[:min_updates] for c in all_critic], axis=0),  # critic_avg
-            np.mean([t[:min_updates] for t in all_temp], axis=0),  # temp_avg
-            np.mean([e[:min_evals] for e in all_eval], axis=0),  # eval_avg
+            (actor_arr.mean(axis=0), actor_arr.std(axis=0)),
+            (critic_arr.mean(axis=0), critic_arr.std(axis=0)),
+            (temp_arr.mean(axis=0), temp_arr.std(axis=0)),
+            (eval_arr.mean(axis=0), eval_arr.std(axis=0)),
         )
 
     plot_learning_curves_comparison(
