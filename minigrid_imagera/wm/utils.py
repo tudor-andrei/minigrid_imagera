@@ -23,7 +23,7 @@ logger = setup_logging()
 def _ensure_dir(path: str):
     """Create parent directories for path if they don't exist."""
     # FIX: without this, plt.savefig raises FileNotFoundError on hyperparamsC
-    # when minigrid_imagera/logs/figures/ hasn't been created yet.
+    # when logs/figures/ hasn't been created yet.
     os.makedirs(os.path.dirname(path), exist_ok=True)
 
 
@@ -194,6 +194,28 @@ def load_logs(
 # -----------------------------------------------------------
 
 
+def warm_start(world_model, env, key, action_size: int, warmup: int = 4):
+    """
+    FIX: warm up h with real posterior steps that return the agent to its start pose.
+    Actions alternate turn-left (0) / turn-right (1); turning never changes position,
+    so after an even number of steps the observation equals the initial one.
+    env must already be reset. Returns (state, last_frame, key).
+    """
+    assert warmup % 2 == 0, "warmup must be even so the agent ends in its start pose"
+    state = world_model.rssm.init_state(batch_size=1)
+    frame = None
+    for i in range(warmup):
+        a = i % 2  # 0 = left, 1 = right, 0, 1, ...
+        obs, _, terminated, truncated, _ = env.step(a)
+        frame = obs["image"]
+        embed = world_model.encode(jnp.array(frame)[None, ...])
+        action_t = jax.nn.one_hot(jnp.array([a]), action_size)
+        state = world_model.sequence_step(state, action_t, embed)  # GRU + posterior
+        if terminated or truncated:
+            break
+    return state, frame, key
+
+
 def plot_conv_features(
     images: jax.Array,
     world_model: WorldModel,
@@ -262,6 +284,7 @@ def plot_reconstruction_sequence(
     path: str = "minigrid_imagera/logs/figures/reconstruction_sequence.png",
     num_frames: int = 10,
     stride: int = 5,
+    initial_frame: np.ndarray = None,  # FIX: x_0, shown as an extra first column without reconstruction
 ):
     """
     Plot a sequence of original frames (top row) vs reconstructions (bottom row).
@@ -274,6 +297,7 @@ def plot_reconstruction_sequence(
         path       : save destination
         num_frames : how many timesteps to show (columns)
         stride     : if set, takes every stride-th frame instead of even sampling
+        initial_frame : (H, W, C) uint8 — reset observation x_0 (optional)
     """
     _ensure_dir(path)
 
@@ -287,13 +311,26 @@ def plot_reconstruction_sequence(
         indices = [int(i * (T - 1) / (num_frames - 1)) for i in range(num_frames)]
 
     n = len(indices)
-    fig, axes = plt.subplots(2, n, figsize=(2 * n, 4))
+    # fig, axes = plt.subplots(2, n, figsize=(2 * n, 4))
+    # FIX: one extra leading column for x_0 when it is provided.
+    offset = 0 if initial_frame is None else 1
+    fig, axes = plt.subplots(2, n + offset, figsize=(2 * (n + offset), 4))
+
+    # FIX: seed column — x_0 has no reconstruction because the model never encodes it.
+    if initial_frame is not None:
+        axes[0, 0].imshow(initial_frame)
+        axes[0, 0].axis("off")
+        axes[0, 0].set_title("t=0\n(initial)", fontsize=7)
+        axes[1, 0].axis("off")
 
     for col, t in enumerate(indices):
+        col += offset  # FIX: shift past the seed column
         # --- original ---
         axes[0, col].imshow(images[t])  # uint8, imshow handles it directly
         axes[0, col].axis("off")
-        axes[0, col].set_title(f"t={t}", fontsize=7)
+        # axes[0, col].set_title(f"t={t}", fontsize=7)
+        # FIX: images[t] is x_{t+1} (the frame produced by action a_t), so label t+1.
+        axes[0, col].set_title(f"t={t + 1}", fontsize=7)
 
         # --- reconstruction ---
         # FIX: scaling in [0,1] pixels for images instead of symlog.
@@ -318,6 +355,7 @@ def plot_reconstruction_gif(
     recons: jax.Array,
     path: str = "minigrid_imagera/logs/figures/reconstruction_sequence.gif",
     fps: int = 1,
+    initial_frame: np.ndarray = None,  # FIX: x_0, shown as the first GIF frame without reconstruction
 ):
     """
     Save an animated GIF comparing original frames (left) and reconstructions
@@ -328,18 +366,33 @@ def plot_reconstruction_gif(
         recons : (T, H, W, C) float32 — decoder output in [0, 1]
         path   : save destination (.gif)
         fps    : frames per second — lower is easier to read (4 recommended)
+        initial_frame : (H, W, C) uint8 — reset observation x_0 (optional)
     """
     _ensure_dir(path)
 
     T = images.shape[0]
     frames = []
 
+    # FIX: build (original, reconstruction, label) triples so x_0 can lead the GIF.
+    # images[t] is x_{t+1}, so labels run 1..T; x_0 is labelled 0 and gets a gray
+    # placeholder instead of a reconstruction.
+    triples = []
+    if initial_frame is not None:
+        x0 = np.array(initial_frame)
+        triples.append((x0, np.full_like(x0, 128), 0))
     for t in range(T):
-        original = np.array(images[t])  # (H, W, C) uint8
         # FIX: scaling in [0,1] pixels for images instead of symlog.
         # recon     = np.array((recons[t] * 255).astype(jnp.uint8))  # (H, W, C) uint8
-        recon = np.array(jnp.clip(recons[t] * 255, 0, 255).astype(jnp.uint8))
+        triples.append(
+            (
+                np.array(images[t]),  # (H, W, C) uint8
+                np.array(jnp.clip(recons[t] * 255, 0, 255).astype(jnp.uint8)),
+                t + 1,
+            )
+        )
 
+    # for t in range(T):
+    for original, recon, label_t in triples:
         # Stack side by side with a 2-pixel white separator
         H, W, C = original.shape
         separator = np.full((H, 2, C), 255, dtype=np.uint8)
@@ -348,7 +401,7 @@ def plot_reconstruction_gif(
         # Add text labels via matplotlib — render to numpy array
         fig, ax = plt.subplots(1, 1, figsize=(4, 2))
         ax.imshow(frame)
-        ax.set_title(f"t={t}    original | reconstruction", fontsize=7)
+        ax.set_title(f"t={label_t}    original | reconstruction", fontsize=7)
         ax.axis("off")
         plt.tight_layout(pad=0.2)
 
@@ -371,7 +424,8 @@ def plot_reconstruction_gif(
     ani = animation.FuncAnimation(
         fig_gif,
         update,
-        frames=T,
+        # frames=T,
+        frames=len(frames),  # FIX: T plus the optional x_0 frame
         interval=int(1000 / fps),  # milliseconds per frame
         blit=True,
     )
@@ -385,6 +439,8 @@ def plot_imagined_sequence(
     imagined_frames: list,
     imagined_rewards: list,
     imagined_conts: list,
+    real_frames: list = None,  # FIX: optional ground-truth frames → second row
+    real_rewards: list = None,  # FIX: optional ground-truth rewards
     path: str = "minigrid_imagera/logs/figures/imagined_sequence.png",
 ):
     """
@@ -406,22 +462,36 @@ def plot_imagined_sequence(
 
     H_steps = len(imagined_frames)
     n = H_steps + 1  # seed + horizon
-
-    fig, axes = plt.subplots(1, n, figsize=(2 * n, 4))
+    rows = 1 if real_frames is None else 2  # FIX
+    fig, axes = plt.subplots(rows, n, figsize=(2 * n, 2 * rows + 2))
+    axes = np.asarray(axes).reshape(rows, n)  # FIX: 2-D indexing for both layouts
 
     # --- seed frame ---
-    axes[0].imshow(seed_image)
-    axes[0].axis("off")
-    axes[0].set_title("t=0\n(seed)", fontsize=7)
+    axes[0, 0].imshow(seed_image)
+    axes[0, 0].axis("off")
+    axes[0, 0].set_title("t=0\n(seed)", fontsize=7)
 
     # --- imagined frames, annotated with reward / continue ---
     for i, frame in enumerate(imagined_frames):
-        axes[i + 1].imshow(frame)
-        axes[i + 1].axis("off")
-        axes[i + 1].set_title(
+        axes[0, i + 1].imshow(frame)
+        axes[0, i + 1].axis("off")
+        axes[0, i + 1].set_title(
             f"t={i + 1}\nr={imagined_rewards[i]:+.3f}  c={imagined_conts[i]:.3f}",
             fontsize=7,
         )
+
+    # FIX: ground-truth row, annotated with true reward and pixel MSE vs the imagined frame.
+    if real_frames is not None:
+        axes[1, 0].axis("off")
+        for i, frame in enumerate(real_frames):
+            mse = np.mean(
+                (imagined_frames[i].astype(np.float32) - frame.astype(np.float32)) ** 2
+            )
+            axes[1, i + 1].imshow(frame)
+            axes[1, i + 1].axis("off")
+            axes[1, i + 1].set_title(
+                f"true r={real_rewards[i]:+.3f}\nmse={mse:.0f}", fontsize=7
+            )
 
     plt.suptitle(
         f"Imagination rollout — {H_steps}-step prior-only dynamics", fontsize=10, y=1.02
@@ -467,12 +537,12 @@ def plot_learning_losses(
     _ensure_dir(path)
 
     steps = np.arange(len(log_history)) * log_every
-    total_loss = [log["total"] for log in log_history]
-    recon_loss = [log["reconstruction"] for log in log_history]
-    reward_loss = [log["reward"] for log in log_history]
-    cont_loss = [log["continue"] for log in log_history]
-    dyn_loss = [log["dynamics"] for log in log_history]
-    repr_loss = [log["representation"] for log in log_history]
+    total_loss = [l["total"] for l in log_history]
+    recon_loss = [l["reconstruction"] for l in log_history]
+    reward_loss = [l["reward"] for l in log_history]
+    cont_loss = [l["continue"] for l in log_history]
+    dyn_loss = [l["dynamics"] for l in log_history]
+    repr_loss = [l["representation"] for l in log_history]
 
     def _smooth(values):
         values = np.asarray(values, dtype=float)
@@ -488,7 +558,7 @@ def plot_learning_losses(
     total_x, total_y = _smooth(total_loss)
     axes[0, 0].plot(total_x, total_y, lw=0.8, label="train")
     if val_log_history is not None:
-        val_total = [log["total"] for log in val_log_history]
+        val_total = [l["total"] for l in val_log_history]
         val_x, val_y = _smooth(val_total)
         axes[0, 0].plot(val_x, val_y, lw=0.8, color="tab:red", label="val")
         axes[0, 0].legend(fontsize=7)
@@ -583,7 +653,7 @@ def plot_learning_losses_comparison(
         all_values = []
         for cell_type, log_history in logs_by_cell.items():
             steps = np.arange(len(log_history)) * log_every
-            values = np.asarray([log[key] for log in log_history])
+            values = np.asarray([l[key] for l in log_history])
             # Moving average
             values = np.convolve(
                 values,

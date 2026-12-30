@@ -8,7 +8,9 @@ from minigrid_imagera.wm.nets import WorldModel, RSSMState
 # DreamerV3: free nats floors the KL — gradient is zero when KL < FREE_NATS.
 # 1.0 is too aggressive and causes posterior collapse; 0.1 allows free training.
 FREE_NATS = 1.0  # DreamerV3 default — 1.0 nat floor on categorical KL,
-# was 0.1 allows KL to train freely below 1 nat
+
+
+# was 0.1 allows KL to train freely below 1 nat.
 
 
 def symlog(x):
@@ -108,9 +110,17 @@ def world_model_loss(model: WorldModel, batch: dict):
         # symlog is NOT used here — targets are bounded [0,1] so scale
         # compression is unnecessary and penalises bright pixels (agent, goal).
         # FIX: plain MSE on [0,1] pixels for images.
+        # FIX: DreamerV3 sums the squared error over pixels (per-sample NLL).
+        # recon_losses.append(jnp.mean((x_hat - image_t.astype(jnp.float32) / 255.0) ** 2))
         # recon_losses.append(jnp.mean((x_hat - symlog(image_t.astype(jnp.float32))) ** 2))
+        # recon_losses.append(jnp.mean((x_hat - image_t.astype(jnp.float32) / 255.0) ** 2))
         recon_losses.append(
-            jnp.mean((x_hat - image_t.astype(jnp.float32) / 255.0) ** 2)
+            jnp.mean(
+                jnp.sum(
+                    (x_hat - image_t.astype(jnp.float32) / 255.0) ** 2,
+                    axis=(-3, -2, -1),
+                )
+            )
         )
 
         # Reward: symlog MSE — rewards can span orders of magnitude across envs.
@@ -176,5 +186,5 @@ def train_step(model: WorldModel, optimizer: nnx.Optimizer, batch: dict):
     (loss, log), grads = nnx.value_and_grad(
         lambda m, b: world_model_loss(m, b), has_aux=True
     )(model, batch)
-    optimizer.update(model, grads)
+    optimizer.update(grads)
     return loss, log

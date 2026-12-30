@@ -49,7 +49,7 @@ class S4Cell(nnx.Module):
         # The inverse-frequency spacing encodes the Legendre polynomial hierarchy
         # that gives S4 its long-range memory properties.
         n = jnp.arange(hidden_size, dtype=jnp.float32)
-        A_magnitude = n + 0.5  # HiPPO-LegS inverse-frequency law
+        A_magnitude = n + 1.0  # HiPPO-LegS inverse-frequency law
         scale = 16.0 / hidden_size  # keeps max |A| ~ 16 regardless of size
         A_init = -scale * A_magnitude  # negative for decay
         self.A_log = nnx.Param(jnp.log(-A_init))  # log(|A|), since A < 0
@@ -71,7 +71,9 @@ class S4Cell(nnx.Module):
         )
         self.delta_bias = nnx.Param(delta_init + jnp.log(-jnp.expm1(-delta_init)))
 
-        self.delta_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
+        # FIX: S4 is linear time-invariant — Δ is a learned per-channel constant
+        # (delta_bias only), not a function of the input, so delta_proj is removed.
+        # self.delta_proj = nnx.Linear(input_size, hidden_size, use_bias=False, rngs=rngs)
         self.input_proj = nnx.Linear(input_size, hidden_size, rngs=rngs)
         self.output_proj = nnx.Linear(hidden_size, hidden_size, rngs=rngs)
         # FIX: add output layer normalization for stability.
@@ -80,11 +82,13 @@ class S4Cell(nnx.Module):
     def __call__(self, h: jax.Array, x: jax.Array):
         u = self.input_proj(x)
 
-        delta = jnp.clip(
-            jax.nn.softplus(self.delta_proj(x) + self.delta_bias.value),
-            1e-3,
-            1e-1,
-        )
+        # delta = jnp.clip(
+        #     jax.nn.softplus(self.delta_proj(x) + self.delta_bias.value),
+        #     1e-3,
+        #     1e-1,
+        # )
+        # FIX: time-invariant Δ — input-dependent Δ is Mamba's selectivity, not S4's.
+        delta = jax.nn.softplus(self.delta_bias.value)
 
         A = -jnp.exp(jnp.clip(self.A_log.value, -8.0, 4.0))
 
@@ -257,7 +261,9 @@ class Encoder(nnx.Module):
         # (flat spatial output) so the linear layer sees where each feature activates,
         # not just whether it activates. Agent position becomes representable.
         # self.linear = nnx.Linear(128, embed_size, rngs=rngs)
-        self.linear = nnx.Linear(5 * 5 * 128, embed_size, rngs=rngs)
+        # FIX: RGBImgPartialObsWrapper gives a 7x7-tile egocentric view at tile_size=8.
+        # self.linear = nnx.Linear(5 * 5 * 128, embed_size, rngs=rngs)
+        self.linear = nnx.Linear(7 * 7 * 128, embed_size, rngs=rngs)
 
     def __call__(self, image: jax.Array) -> jax.Array:
         # FIX: caller is always responsible for the batch dim.
@@ -289,7 +295,9 @@ class Decoder(nnx.Module):
     ):
         self.input_size = stoch_size + deter_size
         self.linear = nnx.Linear(self.input_size, embed_size, rngs=rngs)
-        self.linear_expand = nnx.Linear(embed_size, 5 * 5 * 128, rngs=rngs)
+        # FIX: decoder must start from a 7x7 feature map so the three stride-2.
+        # self.linear_expand = nnx.Linear(embed_size, 5 * 5 * 128, rngs=rngs)
+        self.linear_expand = nnx.Linear(embed_size, 7 * 7 * 128, rngs=rngs)
         self.deconv1 = nnx.ConvTranspose(
             128, 64, (4, 4), strides=(2, 2), padding="SAME", rngs=rngs
         )
@@ -304,7 +312,9 @@ class Decoder(nnx.Module):
         x = jnp.concatenate([state.deter, state.stoch], axis=-1)
         x = nnx.relu(self.linear(x))
         x = nnx.relu(self.linear_expand(x))
-        x = x.reshape((x.shape[0], 5, 5, 128))
+        # FIX: 7x7 spatial map for the 56x56 partial-observation image.
+        # x = x.reshape((x.shape[0], 5, 5, 128))
+        x = x.reshape((x.shape[0], 7, 7, 128))
         x = nnx.relu(self.deconv1(x))
         x = nnx.relu(self.deconv2(x))
         x = self.deconv3(x)

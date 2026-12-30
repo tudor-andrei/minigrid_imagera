@@ -4,7 +4,10 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from flax import nnx
-from minigrid.wrappers import RGBImgObsWrapper
+
+# FIX: partial egocentric RGB view (7x7 tiles * 8px = 56x56x3) instead of the full-grid view.
+# from minigrid.wrappers import RGBImgObsWrapper
+from minigrid.wrappers import RGBImgPartialObsWrapper
 
 from minigrid_imagera.wm.nets import RSSMState, WorldModel
 from minigrid_imagera.wm.utils import (
@@ -16,13 +19,13 @@ from minigrid_imagera.wm.utils import (
     save_model,
     save_logs,
 )
-from minigrid_imagera.wm.losses import world_model_loss, train_step
-from minigrid_imagera.wm.logs import setup_logging
+from wm.losses import world_model_loss, train_step
+from wm.logs import setup_logging
 
 logger = setup_logging()
 
 if __name__ == "__main__":
-    CELL_TYPE = "mamba"
+    CELL_TYPE = "gru"
     SEED = 26
     # DreamerV2/V3 categorical latent: latent_dim variables × categ_num classes.
     # Smaller than DreamerV3's 32*32=1024 but sufficient for a 3x3 grid environment.
@@ -43,8 +46,12 @@ if __name__ == "__main__":
     # Environment
     # -----------------------------------------------------------
 
-    env = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array")
-    env = RGBImgObsWrapper(env)
+    # FIX: SimpleCrossingS9N1 with the agent's partial view. The layout is regenerated
+    # at every reset (seeded by SEED + episode), so the model must infer it from what it sees.
+    # env = gym.make("MiniGrid-Empty-5x5-v0", render_mode="rgb_array")
+    # env = RGBImgObsWrapper(env)
+    env = gym.make("MiniGrid-SimpleCrossingS9N1-v0", render_mode="rgb_array")
+    env = RGBImgPartialObsWrapper(env)
 
     np.random.seed(SEED)
     key = jax.random.PRNGKey(SEED)
@@ -84,9 +91,11 @@ if __name__ == "__main__":
     # Policy (random for now — placeholder for a real policy)
     # -----------------------------------------------------------
 
+    # FIX: uniform-random almost never reaches the goal in a 9x9 crossing → reward head learns ~0.
+    # Forward-biased exploration yields many more goal events.
     def policy(key, action_size):
         key, subkey = jax.random.split(key)
-        action = jax.random.randint(subkey, (), 0, action_size)
+        action = jax.random.choice(subkey, action_size, p=jnp.array([0.2, 0.2, 0.6]))
         return int(action), key
 
     # -----------------------------------------------------------
@@ -95,6 +104,9 @@ if __name__ == "__main__":
 
     episode = 0
     observation, _ = env.reset(seed=SEED + episode)
+    # FIX: keep x_0 for plotting only — it must NOT enter `observations`, since the
+    # training pairs start at (a_0, x_1, r_1, c_1).
+    initial_frame = observation["image"]
 
     observations = []
     actions = []
@@ -129,6 +141,10 @@ if __name__ == "__main__":
         "rewards": jnp.array(rewards, dtype=jnp.float32),
         "continues": jnp.array(continues, dtype=jnp.float32),
     }
+
+    # FIX: gate — fraction of episodes reaching the goal under the exploration policy.
+    logger.info(f"Goal events: {int(sum(r > 0 for r in rewards))} / {episode} episodes")
+    pos_idx = jnp.nonzero(jnp.array(batch["rewards"]) > 0)[0]  # FIX: goal-event indices
 
     # -----------------------------------------------------------
     # Manual forward pass (sanity check shapes)
@@ -251,6 +267,22 @@ if __name__ == "__main__":
     save_model(world_model, config, cell_type=CELL_TYPE, tag="last")
     save_logs(log_history, cell_type=CELL_TYPE, tag="last")
 
+    # FIX: gate — reward head must recover goal rewards (true range 0.1–1.0) on a posterior pass.
+    t0 = int(np.clip(pos_idx[0] - CHUNK_LEN // 2, 0, T - CHUNK_LEN - 1))
+    state = world_model.rssm.init_state(batch_size=1)
+    for step in range(t0, t0 + CHUNK_LEN):
+        embed = world_model.encode(images[step][None, ...])
+        state = world_model.sequence_step(state, actions[step][None, :], embed)
+        if batch["rewards"][step] > 0:
+            logger.info(
+                f"Goal step: true={float(batch['rewards'][step]):.3f}  "
+                f"pred={float(world_model.predict_reward(state).squeeze()):.3f}"
+            )
+        state = RSSMState(
+            deter=state.deter * batch["continues"][step],
+            stoch=state.stoch * batch["continues"][step],
+        )
+
     # Restore best weights before evaluation and plotting
     logger.info(
         f"\nRestoring best model from step {best_step} with loss {best_loss:.4f}"
@@ -290,8 +322,15 @@ if __name__ == "__main__":
     plot_learning_losses(LOG_EVERY, log_history)
     plot_conv_features(images, world_model)
     plot_original_vs_reconstruction(images_chunk, recons_chunk)
-    plot_reconstruction_sequence(images_chunk, recons_chunk)
-    plot_reconstruction_gif(images[:CHUNK_LEN], recons_chunk)
+    # plot_reconstruction_sequence(images_chunk, recons_chunk)
+    # plot_reconstruction_gif(images[:CHUNK_LEN], recons_chunk)
+    # FIX: show x_0 as the first column / frame.
+    plot_reconstruction_sequence(
+        images_chunk, recons_chunk, initial_frame=initial_frame
+    )
+    plot_reconstruction_gif(
+        images[:CHUNK_LEN], recons_chunk, initial_frame=initial_frame
+    )
 
     # -----------------------------------------------------------
     # Save best checkpoint
