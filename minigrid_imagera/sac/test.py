@@ -15,6 +15,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
+
 # FIX: must match the training observation wrapper.
 # from minigrid.wrappers import RGBImgObsWrapper
 from minigrid.wrappers import RGBImgPartialObsWrapper
@@ -39,13 +40,13 @@ logger = setup_logging()
 
 
 def run_episode(
-        env,
-        world_model: WorldModel,
-        agent: SACAgent,
-        action_size: int,
-        seed: int,
-        greedy: bool = True,
-        record_first: bool = False,
+    env,
+    world_model: WorldModel,
+    agent: SACAgent,
+    action_size: int,
+    seed: int,
+    greedy: bool = True,
+    record_first: bool = False,
 ) -> tuple[float, int, list, list, list, list]:
     """
     Run one episode with posterior-grounded latent states.
@@ -81,7 +82,9 @@ def run_episode(
     #     action_t = jax.nn.one_hot(jnp.array([a0]), action_size)
     # FIX: same warm-up start as training.
     env.reset(seed=seed)
-    state, frame, _ = warm_wm_start(world_model, env, jax.random.PRNGKey(seed), action_size)
+    state, frame, _ = warm_wm_start(
+        world_model, env, jax.random.PRNGKey(seed), action_size
+    )
     observation = {"image": frame}
 
     score = 0.0
@@ -109,8 +112,11 @@ def run_episode(
 
         # --- SAC action selection ---
         s_vec = jnp.concatenate([state.deter, state.stoch], axis=-1).squeeze(0)
-        action_idx = agent.choose_action(s_vec) if greedy else \
-            agent.sample_action(s_vec, jax.random.PRNGKey(steps + seed))
+        action_idx = (
+            agent.choose_action(s_vec)
+            if greedy
+            else agent.sample_action(s_vec, jax.random.PRNGKey(steps + seed))
+        )
         action_t = jax.nn.one_hot(jnp.array([action_idx]), action_size)
 
         if record_first:
@@ -128,7 +134,9 @@ def run_episode(
         done = terminated or truncated
 
         embed = world_model.encode(jnp.array(observation["image"])[None, ...])
-        state = world_model.sequence_step(state, action_t, embed)  # FIX: same update as training
+        state = world_model.sequence_step(
+            state, action_t, embed
+        )  # FIX: same update as training
 
         score += reward
         steps += 1
@@ -146,14 +154,14 @@ def run_episode(
 
 
 def run_imagination_episode(
-        env,
-        world_model: WorldModel,
-        agent: SACAgent,
-        seed_image: np.ndarray,
-        action_size: int,
-        horizon: int,
-        greedy: bool = True,
-        seed: int = 0,
+    env,
+    world_model: WorldModel,
+    agent: SACAgent,
+    seed_image: np.ndarray,
+    action_size: int,
+    horizon: int,
+    greedy: bool = True,
+    seed: int = 0,
 ) -> tuple[float, list, list, list, list]:
     """
     Run one imagination rollout — train/test-consistent evaluation.
@@ -215,8 +223,11 @@ def run_imagination_episode(
     for step in range(horizon):
         # --- SAC action selection from imagined latent state ---
         s_vec = jnp.concatenate([state.deter, state.stoch], axis=-1).squeeze(0)
-        action_idx = agent.choose_action(s_vec) if greedy else \
-            agent.sample_action(s_vec, jax.random.PRNGKey(seed + step))
+        action_idx = (
+            agent.choose_action(s_vec)
+            if greedy
+            else agent.sample_action(s_vec, jax.random.PRNGKey(seed + step))
+        )
         action_oh = jax.nn.one_hot(jnp.array([action_idx]), action_size)
 
         q_all = np.array(
@@ -237,7 +248,9 @@ def run_imagination_episode(
 
         # FIX: decoder output is in [0,1] — scale directly to pixels.
         # imagined_frames.append(np.array(jnp.clip(symexp(x_hat[0]), 0, 255).astype(jnp.uint8)))
-        imagined_frames.append(np.array(jnp.clip(x_hat[0] * 255, 0, 255).astype(jnp.uint8)))
+        imagined_frames.append(
+            np.array(jnp.clip(x_hat[0] * 255, 0, 255).astype(jnp.uint8))
+        )
         action_log.append(action_idx)
         reward_log.append(r_hat)
         score += r_hat
@@ -295,7 +308,9 @@ def main():
     # Load SAC agent
     # -----------------------------------------------------------
 
-    STATE_SIZE = wm_config["deter_size"] + wm_config["latent_dim"] * wm_config["categ_num"]
+    STATE_SIZE = (
+        wm_config["deter_size"] + wm_config["latent_dim"] * wm_config["categ_num"]
+    )
     ACTION_SIZE = wm_config["action_size"]
 
     sac_config = load_config(
@@ -333,11 +348,16 @@ def main():
     for episode in range(NUM_EPISODES):
         # ep_seed = SEED + episode
         ep_seed = SEED + 2_000_000 + episode  # FIX
-        record = (episode == 0)  # record frames and Q-values for the first episode only
+        record = episode == 0  # record frames and Q-values for the first episode only
 
         score, steps, frame_log, action_log, reward_log, q_log = run_episode(
-            env, world_model, agent, ACTION_SIZE,
-            seed=ep_seed, greedy=GREEDY, record_first=record,
+            env,
+            world_model,
+            agent,
+            ACTION_SIZE,
+            seed=ep_seed,
+            greedy=GREEDY,
+            record_first=record,
         )
         scores.append(score)
         lengths.append(steps)
@@ -383,13 +403,17 @@ def main():
         observation, _ = env.reset(seed=SEED + 2_000_000 + episode)  # FIX
         # ...and its call argument: seed=SEED + 2_000_000 + episode
 
-        imag_score, imag_frames, imag_actions, imag_rewards, imag_q_log = run_imagination_episode(
-            env, world_model, agent,
-            seed_image=observation["image"],
-            action_size=ACTION_SIZE,
-            horizon=IMAGINATION_HORIZON,
-            greedy=GREEDY,
-            seed=SEED + 2_000_000 + episode,
+        imag_score, imag_frames, imag_actions, imag_rewards, imag_q_log = (
+            run_imagination_episode(
+                env,
+                world_model,
+                agent,
+                seed_image=observation["image"],
+                action_size=ACTION_SIZE,
+                horizon=IMAGINATION_HORIZON,
+                greedy=GREEDY,
+                seed=SEED + 2_000_000 + episode,
+            )
         )
         imag_scores.append(imag_score)
         imag_lengths.append(len(imag_actions))
@@ -421,9 +445,14 @@ def main():
     # Policy rollout plots — first episode of each protocol
     # -----------------------------------------------------------
 
-    plot_policy_sequence(first_frame_log, first_action_log, first_reward_log, first_q_log)
     plot_policy_sequence(
-        first_imag_frames, first_imag_actions, first_imag_rewards, first_imag_q_log,
+        first_frame_log, first_action_log, first_reward_log, first_q_log
+    )
+    plot_policy_sequence(
+        first_imag_frames,
+        first_imag_actions,
+        first_imag_rewards,
+        first_imag_q_log,
         path="minigrid_imagera/logs/figures/imagined_policy_sequence.png",
     )
 
@@ -433,7 +462,8 @@ def main():
 
     plot_evaluation_curves(scores, lengths)
     plot_evaluation_curves(
-        imag_scores, imag_lengths,
+        imag_scores,
+        imag_lengths,
         path="minigrid_imagera/logs/figures/imagined_evaluation_curves.png",
     )
 

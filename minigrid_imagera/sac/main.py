@@ -3,6 +3,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 from flax import nnx
+
 # FIX: must match the world model's training observation (56x56x3 egocentric view).
 # from minigrid.wrappers import RGBImgObsWrapper
 from minigrid.wrappers import RGBImgPartialObsWrapper
@@ -23,8 +24,9 @@ from minigrid_imagera.sac.logs import setup_logging
 logger = setup_logging()
 
 
-def run_evaluation_rollout(world_model, agent, env, action_size, seed,
-                           greedy=True, pool=None, explore_p=None):
+def run_evaluation_rollout(
+    world_model, agent, env, action_size, seed, greedy=True, pool=None, explore_p=None
+):
     # FIX: posterior rollout with the same warm_start as training (no x_0 / random-a0 mismatch);
     # optionally stores real posterior latents [h; z] as imagination start states.
     env.reset(seed=seed)
@@ -38,20 +40,26 @@ def run_evaluation_rollout(world_model, agent, env, action_size, seed,
         if explore_p is not None:
             action_idx = int(np.random.choice(action_size, p=explore_p))
         else:
-            action_idx = agent.choose_action(s_vec) if greedy else agent.sample_action(s_vec, subkey)
+            action_idx = (
+                agent.choose_action(s_vec)
+                if greedy
+                else agent.sample_action(s_vec, subkey)
+            )
         observation, reward, terminated, truncated, _ = env.step(action_idx)
         done = terminated or truncated
         score += reward
         steps += 1
         embed = world_model.encode(jnp.array(observation["image"])[None, ...])
         state = world_model.sequence_step(
-            state, jax.nn.one_hot(jnp.array([action_idx]), action_size), embed)
+            state, jax.nn.one_hot(jnp.array([action_idx]), action_size), embed
+        )
     return score, steps
 
 
 if __name__ == "__main__":
-
-    CELL_TYPE = "gru"  # FIX: "gru", "s4", or "mamba" — must match the trained WM's cell_type.
+    CELL_TYPE = (
+        "gru"  # FIX: "gru", "s4", or "mamba" — must match the trained WM's cell_type.
+    )
     SEEDS = [26, 27, 28, 29, 30]  # FIX: multi-seed training — was a single SEED=26 run.
     HORIZON = 10  # imagination rollout length — matches wm/test.py
     NUM_IMAGINE = 200_000  # total imagined transitions
@@ -77,7 +85,6 @@ if __name__ == "__main__":
     # -----------------------------------------------------------
 
     for SEED in SEEDS:
-
         logger.info(f"\n=== Training SAC — seed {SEED} ===")
 
         # FIX: SimpleCrossingS9N1 with the partial egocentric view, same as wm/main.py.
@@ -119,7 +126,9 @@ if __name__ == "__main__":
         # SAC agent — state = concatenated RSSM latent [h; z]
         # -----------------------------------------------------------
 
-        STATE_SIZE = wm_config["deter_size"] + wm_config["latent_dim"] * wm_config["categ_num"]
+        STATE_SIZE = (
+            wm_config["deter_size"] + wm_config["latent_dim"] * wm_config["categ_num"]
+        )
         ACTION_SIZE = wm_config["action_size"]
 
         sac_config = {
@@ -140,7 +149,9 @@ if __name__ == "__main__":
             tau=TAU,
             rngs=rngs,
         )
-        logger.info(f"SAC agent initialised. State size: {STATE_SIZE}, Actions: {ACTION_SIZE}")
+        logger.info(
+            f"SAC agent initialised. State size: {STATE_SIZE}, Actions: {ACTION_SIZE}"
+        )
 
         # -----------------------------------------------------------
         # Seed RSSM with one real observation → initial latent state
@@ -166,17 +177,29 @@ if __name__ == "__main__":
         pool = []
         goal_pool = []  # FIX: states from the last 3 * HORIZON steps of goal-reaching episodes
         for k in range(60):
-            score, _ = run_evaluation_rollout(world_model, agent, env, ACTION_SIZE, SEED + 10_000 + k,
-                                              greedy=False, pool=pool, explore_p=EXPLORE_P)
+            score, _ = run_evaluation_rollout(
+                world_model,
+                agent,
+                env,
+                ACTION_SIZE,
+                SEED + 10_000 + k,
+                greedy=False,
+                pool=pool,
+                explore_p=EXPLORE_P,
+            )
             if score > 0:
                 goal_pool.extend(pool[-HORIZON:])
 
-        logger.info(f"Pool: {len(pool)}  goal pool: {len(goal_pool)}")  # FIX: confirm the goal-biased start is active
+        logger.info(
+            f"Pool: {len(pool)}  goal pool: {len(goal_pool)}"
+        )  # FIX: confirm the goal-biased start is active
 
         # FIX: half of the imagination starts are near the goal, so the sparse reward is actually seen.
         source = goal_pool if (len(goal_pool) > 0 and np.random.rand() < 0.5) else pool
         s0 = source[np.random.randint(len(source))]
-        rssm_state = RSSMState(deter=jnp.array(s0[None, :DETER]), stoch=jnp.array(s0[None, DETER:]))
+        rssm_state = RSSMState(
+            deter=jnp.array(s0[None, :DETER]), stoch=jnp.array(s0[None, DETER:])
+        )
 
         logger.info("RSSM seeded. Beginning imagination-based SAC training.")
 
@@ -195,7 +218,6 @@ if __name__ == "__main__":
         episode = 0
 
         for step in range(NUM_IMAGINE):
-
             # --- Latent state vector for SAC: [h; z] ---
             s_vec = jnp.concatenate(
                 [rssm_state.deter, rssm_state.stoch], axis=-1
@@ -205,26 +227,38 @@ if __name__ == "__main__":
             key, subkey = jax.random.split(key)
             # action_idx  = agent.sample_action(s_vec, subkey)
             # FIX: behaviour-policy mix — the near-uniform initial SAC policy rarely reaches the sparse goal reward.
-            action_idx = int(np.random.choice(ACTION_SIZE, p=EXPLORE_P)) if np.random.rand() < EXPLORE_MIX \
+            action_idx = (
+                int(np.random.choice(ACTION_SIZE, p=EXPLORE_P))
+                if np.random.rand() < EXPLORE_MIX
                 else agent.sample_action(s_vec, subkey)
+            )
             action_oh = jax.nn.one_hot(jnp.array([action_idx]), ACTION_SIZE)
 
             # --- Imagine next state via world model prior (no encoder) ---
             next_rssm = world_model.sequence_step(rssm_state, action_oh, embed=None)
             r_hat = float(world_model.predict_reward(next_rssm).squeeze())
-            c_hat = float(jax.nn.sigmoid(world_model.predict_continue(next_rssm)).squeeze())
+            c_hat = float(
+                jax.nn.sigmoid(world_model.predict_continue(next_rssm)).squeeze()
+            )
 
             # --- Next latent state vector ---
             ns_vec = jnp.concatenate(
                 [next_rssm.deter, next_rssm.stoch], axis=-1
             ).squeeze(0)  # (state_size,)
 
-            agent.store_transition(np.array(s_vec), action_idx, r_hat * REWARD_SCALE, np.array(ns_vec), c_hat)
+            agent.store_transition(
+                np.array(s_vec),
+                action_idx,
+                r_hat * REWARD_SCALE,
+                np.array(ns_vec),
+                c_hat,
+            )
 
             # FIX: diagnostic — share of imagined transitions with a goal-like reward.
             if step == 5_000:
                 logger.info(
-                    f"Imagined goal-reward share: {float(np.mean(agent.buffer.rewards[:agent.buffer.size] > 0.1)):.4f}")
+                    f"Imagined goal-reward share: {float(np.mean(agent.buffer.rewards[: agent.buffer.size] > 0.1)):.4f}"
+                )
 
             episode_score += r_hat
             episode_steps += 1
@@ -247,9 +281,15 @@ if __name__ == "__main__":
                 # z, _       = world_model.posterior(h, embed)
                 # rssm_state = RSSMState(deter=h, stoch=z)
                 # FIX: half of the imagination starts are near the goal, so the sparse reward is actually seen.
-                source = goal_pool if (len(goal_pool) > 0 and np.random.rand() < 0.5) else pool
+                source = (
+                    goal_pool
+                    if (len(goal_pool) > 0 and np.random.rand() < 0.5)
+                    else pool
+                )
                 s0 = source[np.random.randint(len(source))]
-                rssm_state = RSSMState(deter=jnp.array(s0[None, :DETER]), stoch=jnp.array(s0[None, DETER:]))
+                rssm_state = RSSMState(
+                    deter=jnp.array(s0[None, :DETER]), stoch=jnp.array(s0[None, DETER:])
+                )
 
                 score_history.append(episode_score)
                 episode_score = 0.0
@@ -272,8 +312,15 @@ if __name__ == "__main__":
                 # )
                 # FIX: fixed held-out layouts, averaged over EVAL_EPISODES.
                 eval_results = [
-                    run_evaluation_rollout(world_model, agent, eval_env, ACTION_SIZE, seed=SEED + 1_000_000 + k)
-                    for k in range(EVAL_EPISODES)]
+                    run_evaluation_rollout(
+                        world_model,
+                        agent,
+                        eval_env,
+                        ACTION_SIZE,
+                        seed=SEED + 1_000_000 + k,
+                    )
+                    for k in range(EVAL_EPISODES)
+                ]
                 eval_score = float(np.mean([r[0] for r in eval_results]))
                 eval_steps = int(np.mean([r[1] for r in eval_results]))
                 eval_score_history.append(eval_score)
@@ -290,7 +337,9 @@ if __name__ == "__main__":
                 if eval_avg > best_eval_score:
                     best_step = step
                     best_eval_score = eval_avg
-                    save_model(agent, sac_config, cell_type=CELL_TYPE, seed=SEED, tag="best")
+                    save_model(
+                        agent, sac_config, cell_type=CELL_TYPE, seed=SEED, tag="best"
+                    )
 
             if step % LOG_EVERY == 0 and log is not None:
                 logger.info(
@@ -312,16 +361,28 @@ if __name__ == "__main__":
         # -----------------------------------------------------------
 
         plot_learning_curves(
-            log_history, score_history, eval_score_history, eval_average_score_history, EVALUATE_EVERY,
+            log_history,
+            score_history,
+            eval_score_history,
+            eval_average_score_history,
+            EVALUATE_EVERY,
             path=f"minigrid_imagera/logs/figures/learning_curves_seed_{SEED}.png",  # FIX: per-seed path — was
             # overwritten by each seed
         )
 
         save_model(agent, sac_config, cell_type=CELL_TYPE, seed=SEED, tag="last")
-        save_logs(log_history, score_history,
-                  eval_score_history, eval_average_score_history,  # FIX: was missing — save_logs now requires these
-                  cell_type=CELL_TYPE, seed=SEED, tag="last")  # FIX: new call, see utils.py addition below
+        save_logs(
+            log_history,
+            score_history,
+            eval_score_history,
+            eval_average_score_history,  # FIX: was missing — save_logs now requires these
+            cell_type=CELL_TYPE,
+            seed=SEED,
+            tag="last",
+        )  # FIX: new call, see utils.py addition below
 
         logger.info(f"Seed {SEED} done. Best eval avg score: {best_eval_score:.4f}")
 
-    plot_multi_seed_curves(seeds=SEEDS, evaluate_every=EVALUATE_EVERY, cell_type=CELL_TYPE)
+    plot_multi_seed_curves(
+        seeds=SEEDS, evaluate_every=EVALUATE_EVERY, cell_type=CELL_TYPE
+    )
