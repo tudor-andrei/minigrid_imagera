@@ -154,7 +154,7 @@ echo 'export XLA_PYTHON_CLIENT_ALLOCATOR=platform' >> ~/.bashrc
 source ~/.bashrc
 ```
 
-Or launch the application with:
+Or launch the application with (platform optional):
 
 ```bash
 XLA_PYTHON_CLIENT_PREALLOCATE=false \
