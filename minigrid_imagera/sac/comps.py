@@ -1,49 +1,53 @@
 import numpy as np
-from minigrid_imagera.sac.utils import load_logs, plot_learning_curves_comparison
-from minigrid_imagera.sac.logs import setup_logging
+
+from sac.logs import setup_logging
+from sac.utils import load_logs, plot_learning_curves_comparison
 
 logger = setup_logging()
 
-if __name__ == "__main__":
-    EVALUATE_EVERY = 2_000
-    CELL_TYPES = ("gru", "s4", "mamba")
-    SEEDS = [26, 27, 28, 29, 30]
-    TAG = "last"
+EVALUATE_EVERY = 2_000
+CELL_TYPES = ("gru", "s4", "mamba")
+SEEDS = (26, 27, 28, 29, 30)
+TAG = "last"
+FIGURE_PATH = "minigrid_imagera/logs/figures/learning_curves_comparison.png"
 
+
+def _mean_std(
+    series_list: list[list[float]], length: int
+) -> tuple[np.ndarray, np.ndarray]:
+    arr = np.asarray([series[:length] for series in series_list], dtype=np.float32)
+    return arr.mean(axis=0), arr.std(axis=0)
+
+
+if __name__ == "__main__":
     logs_by_cell = {}
+
     for cell_type in CELL_TYPES:
-        all_actor, all_critic, all_temp, all_eval = [], [], [], []
+        actor_losses, critic_losses, temp_losses, eval_returns = [], [], [], []
+
         for seed in SEEDS:
-            log_history, _, _, eval_avg = load_logs(
+            log_history, _, _, eval_avg_returns = load_logs(
                 cell_type=cell_type, seed=seed, tag=TAG
             )
-            all_actor.append([l["actor"] for l in log_history])
-            all_critic.append(
-                [0.5 * (l["critic_1"] + l["critic_2"]) for l in log_history]
+            actor_losses.append([entry["actor"] for entry in log_history])
+            critic_losses.append(
+                [0.5 * (entry["critic_1"] + entry["critic_2"]) for entry in log_history]
             )
-            all_temp.append([l["lambda"] for l in log_history])
-            all_eval.append(eval_avg)
+            temp_losses.append([entry["temp"] for entry in log_history])
+            eval_returns.append(eval_avg_returns)
 
-        min_updates = min(len(a) for a in all_actor)
-        min_evals = min(len(e) for e in all_eval)
+        min_steps = min(len(losses) for losses in actor_losses)
+        min_evals = min(len(returns) for returns in eval_returns)
 
-        # FIX: keep the per-seed arrays so the std can be computed — was mean-only.
-        actor_arr = np.array([a[:min_updates] for a in all_actor])
-        critic_arr = np.array([c[:min_updates] for c in all_critic])
-        temp_arr = np.array([t[:min_updates] for t in all_temp])
-        eval_arr = np.array([e[:min_evals] for e in all_eval])
-
-        # FIX: each entry is now a (mean, std) pair instead of just the mean.
         logs_by_cell[cell_type] = (
-            (actor_arr.mean(axis=0), actor_arr.std(axis=0)),
-            (critic_arr.mean(axis=0), critic_arr.std(axis=0)),
-            (temp_arr.mean(axis=0), temp_arr.std(axis=0)),
-            (eval_arr.mean(axis=0), eval_arr.std(axis=0)),
+            _mean_std(actor_losses, min_steps),
+            _mean_std(critic_losses, min_steps),
+            _mean_std(temp_losses, min_steps),
+            _mean_std(eval_returns, min_evals),
         )
 
     plot_learning_curves_comparison(
         logs_by_cell=logs_by_cell,
         evaluate_every=EVALUATE_EVERY,
-        path="minigrid_imagera/logs/figures/learning_curves_comparison.png",
+        path=FIGURE_PATH,
     )
-    logger.info("Saved SAC GRU vs S4 vs Mamba comparison")
